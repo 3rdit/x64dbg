@@ -14,6 +14,18 @@
 
 namespace
 {
+    QString formatStackSymbol(const DbgSymbolInfo & sym)
+    {
+        QString label = sym.offset == 0
+                        ? sym.name
+                        : QStringLiteral("%1+%2").arg(sym.name, ToHexString(sym.offset));
+        if(sym.isPltStub)
+            return QStringLiteral("<%1>").arg(label);
+        if(!sym.moduleName.isEmpty())
+            return QStringLiteral("%1.%2").arg(sym.moduleName, label);
+        return label;
+    }
+
     QString formatStackTarget(DbgAdapter* adapter, const duint addr, const char* knownModule = nullptr)
     {
         if(addr == 0)
@@ -21,16 +33,7 @@ namespace
 
         DbgSymbolInfo sym;
         if(adapter && adapter->symbolFromAddr(addr, sym))
-        {
-            QString label = sym.offset == 0
-                            ? sym.name
-                            : QStringLiteral("%1+%2").arg(sym.name, ToHexString(sym.offset));
-            if(sym.isPltStub)
-                return QStringLiteral("<%1>").arg(label);
-            if(!sym.moduleName.isEmpty())
-                return QStringLiteral("%1.%2").arg(sym.moduleName, label);
-            return label;
-        }
+            return formatStackSymbol(sym);
 
         QString addrStr = ToPtrString(addr);
         if(knownModule && knownModule[0] != '\0')
@@ -415,11 +418,36 @@ bool CPUStack::resolveSlotComment(const duint rva, QString & out, bool & isRetur
         comment.valid = true;
         comment.isReturnTo = resolveReturnTo(ptr, fromAddr);
 
-        const QString target = formatStackTarget(mAdapter, ptr, modName);
-        if(!comment.isReturnTo)
-            comment.text = target;
-        else
+        if(comment.isReturnTo)
+        {
+            const QString target = formatStackTarget(mAdapter, ptr, modName);
             comment.text = QStringLiteral("return to %1 from %2").arg(target, formatStackTarget(mAdapter, fromAddr));
+        }
+        else
+        {
+            DbgSymbolInfo sym;
+            if(mAdapter->symbolFromAddr(ptr, sym))
+            {
+                comment.text = formatStackSymbol(sym);
+            }
+            else
+            {
+                char str[MAX_STRING_SIZE] = "";
+                if(DbgGetStringAt(ptr, str))
+                    comment.text = QStringLiteral("%1.%2").arg(QString::fromUtf8(modName), QString::fromUtf8(str));
+                else
+                    comment.text = QStringLiteral("%1.%2").arg(QString::fromUtf8(modName), ToPtrString(ptr));
+            }
+        }
+    }
+    else
+    {
+        char str[MAX_STRING_SIZE] = "";
+        if(DbgGetStringAt(ptr, str))
+        {
+            comment.valid = true;
+            comment.text = QString::fromUtf8(str);
+        }
     }
 
     constexpr int kMaxCommentCache = 4096;

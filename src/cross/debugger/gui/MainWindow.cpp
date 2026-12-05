@@ -79,12 +79,18 @@ MainWindow::MainWindow(const QString & settingsPath, QWidget* parent)
     connect(mAdapter, &DbgAdapter::registersUpdated, this, [this](const REGDUMP & dump)
     {
         mRegisters->setRegisters(&dump);
-        if(dump.regcontext.cip != 0 && mAdapter->isActive() &&
-                !Bridge::getBridge()->mIsRunning && dump.regcontext.cip != Bridge::getBridge()->mLastCip)
+        if(mAdapter->isActive() && !Bridge::getBridge()->mIsRunning)
         {
-            Bridge::getBridge()->setDebugState(paused, dump.regcontext.cip);
-            mDisassembly->disassembleAtSlot(dump.regcontext.cip, dump.regcontext.cip);
-            mDisassembly->gotoAddress(dump.regcontext.cip);
+            if(dump.regcontext.cip != 0 && dump.regcontext.cip != Bridge::getBridge()->mLastCip)
+            {
+                Bridge::getBridge()->setDebugState(paused, dump.regcontext.cip);
+                mDisassembly->disassembleAtSlot(dump.regcontext.cip, dump.regcontext.cip);
+                mDisassembly->gotoAddress(dump.regcontext.cip);
+            }
+            else
+            {
+                mDisassembly->reloadData();
+            }
         }
     }, Qt::QueuedConnection);
     connect(mAdapter, &DbgAdapter::logMessage, this, &MainWindow::onLogMessage, Qt::QueuedConnection);

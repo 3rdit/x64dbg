@@ -205,6 +205,7 @@ QWidget* SettingsDialog::createDisassemblerTab()
 
     const auto interactionGroup = new QGroupBox(tr("Interaction"), tab);
     const auto interactionLayout = new QVBoxLayout(interactionGroup);
+    addBoolCheck(interactionLayout, interactionGroup, tr("Auto-comments only on RIP"), "Disassembler", "OnlyCipAutoComments");
     addBoolCheck(interactionLayout, interactionGroup, tr("Do not highlight operands"), "Disassembler", "NoHighlightOperands", true);
     addBoolCheck(interactionLayout, interactionGroup, tr("Permanent highlighting mode"), "Disassembler", "PermanentHighlightingMode", true);
     addBoolCheck(interactionLayout, interactionGroup, tr("Disable branch disassembly preview popup"), "Disassembler", "NoBranchDisasmPreview");
