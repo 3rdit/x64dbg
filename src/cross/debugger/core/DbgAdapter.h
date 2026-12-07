@@ -145,6 +145,7 @@ signals:
     // Raised when the debuggee replaces its address space via execve.
     void imageReplaced();
     void registersUpdated(const REGDUMP & regs);
+    void registerEdited(const REGDUMP & regs);
     void logMessage(const QString & msg);
     void errorMessage(const QString & error);
     void stopped(duint rip, const QString & reason);

@@ -232,7 +232,11 @@ bool DbgAdapter::writeRegister(const char* name, const duint value)
 
     ElfBugRegisters regs = {};
     if(ElfBugGetRegisters(mDebugger, &regs))
-        emit registersUpdated(toRegDump(regs));
+    {
+        const REGDUMP dump = toRegDump(regs);
+        emit registersUpdated(dump);
+        emit registerEdited(dump);
+    }
     scheduleThreadRefresh();
     return true;
 }

@@ -128,8 +128,9 @@ void CPUStack::onRegistersUpdated(const REGDUMP & regs)
 
     if(mStackFrozen && regs.regcontext.csp != 0)
     {
-        // Keep mCsp live so "Go to RSP" still targets the live value.
+        // Keep mCsp live so "Go to RSP" still targets the live value, and repaint updated bytes/strings.
         mCsp = regs.regcontext.csp;
+        reloadData();
         return;
     }
 
@@ -426,24 +427,33 @@ bool CPUStack::resolveSlotComment(const duint rva, QString & out, bool & isRetur
         else
         {
             DbgSymbolInfo sym;
-            if(mAdapter->symbolFromAddr(ptr, sym))
+            char str[MAX_STRING_SIZE] = "";
+            const bool hasSym = mAdapter->symbolFromAddr(ptr, sym);
+            const bool isCode = mAdapter->isCodePtr(ptr);
+            if(hasSym && (isCode || sym.offset == 0))
+            {
+                comment.text = formatStackSymbol(sym);
+                if(!isCode && DbgGetStringAt(mAdapter, ptr, str))
+                    comment.text += QStringLiteral(": ") + QString::fromUtf8(str);
+            }
+            else if(DbgGetStringAt(mAdapter, ptr, str))
+            {
+                comment.text = QStringLiteral("%1.%2").arg(QString::fromUtf8(modName), QString::fromUtf8(str));
+            }
+            else if(hasSym)
             {
                 comment.text = formatStackSymbol(sym);
             }
             else
             {
-                char str[MAX_STRING_SIZE] = "";
-                if(DbgGetStringAt(ptr, str))
-                    comment.text = QStringLiteral("%1.%2").arg(QString::fromUtf8(modName), QString::fromUtf8(str));
-                else
-                    comment.text = QStringLiteral("%1.%2").arg(QString::fromUtf8(modName), ToPtrString(ptr));
+                comment.text = QStringLiteral("%1.%2").arg(QString::fromUtf8(modName), ToPtrString(ptr));
             }
         }
     }
     else
     {
         char str[MAX_STRING_SIZE] = "";
-        if(DbgGetStringAt(ptr, str))
+        if(DbgGetStringAt(mAdapter, ptr, str))
         {
             comment.valid = true;
             comment.text = QString::fromUtf8(str);

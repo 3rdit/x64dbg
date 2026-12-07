@@ -126,13 +126,20 @@ namespace
     }
 
     QString formatCallDisassembly(const ZydisDecodedInstruction & instr,
-                                  const QString & destLabel,
+                                  const QString & targetLabel,
                                   const bool indirectMem)
     {
-        const QLatin1String mnem(instr.mnemonic == ZYDIS_MNEMONIC_CALL ? "call" : "jmp");
+        QString prefix;
+        if((instr.attributes & ZYDIS_ATTRIB_HAS_BND) != 0)
+            prefix = QStringLiteral("bnd ");
+        else if((instr.attributes & ZYDIS_ATTRIB_HAS_NOTRACK) != 0)
+            prefix = QStringLiteral("notrack ");
+
+        const char* mnemRaw = ZydisMnemonicGetString(instr.mnemonic);
+        const QLatin1String mnem(mnemRaw ? mnemRaw : "call");
         if(indirectMem)
-            return QStringLiteral("%1 qword ptr [%2]").arg(mnem, destLabel);
-        return QStringLiteral("%1 %2").arg(mnem, destLabel);
+            return QStringLiteral("%1%2 qword ptr [%3]").arg(prefix, mnem, targetLabel);
+        return QStringLiteral("%1%2 %3").arg(prefix, mnem, targetLabel);
     }
 
     bool isUnresolvedLazyGotTarget(DbgAdapter* adapter, const duint target)
@@ -214,10 +221,27 @@ namespace
         return true;
     }
 
+    bool extractIndexedStringDisplacement(const ZydisDecodedOperand & op, duint & outAddr)
+    {
+        if(op.type != ZYDIS_OPERAND_TYPE_MEMORY || !op.mem.disp.has_displacement)
+            return false;
+        if(op.mem.segment == ZYDIS_REGISTER_FS || op.mem.segment == ZYDIS_REGISTER_GS)
+            return false;
+        if(op.mem.base == ZYDIS_REGISTER_RSP || op.mem.base == ZYDIS_REGISTER_ESP ||
+                op.mem.base == ZYDIS_REGISTER_RBP || op.mem.base == ZYDIS_REGISTER_EBP ||
+                op.mem.base == ZYDIS_REGISTER_RIP || op.mem.base == ZYDIS_REGISTER_EIP)
+            return false;
+        if(op.mem.disp.value < static_cast<int64_t>(kMinValidAddress) || op.mem.disp.value > 0x7FFFFFFF)
+            return false;
+        outAddr = static_cast<duint>(op.mem.disp.value);
+        return true;
+    }
+
     struct CachedCallTarget
     {
         duint destAddress = 0;
         QString label;
+        QString disasmLabel;
     };
 
     struct ModuleScanMeta
@@ -670,7 +694,8 @@ ReferenceScanStatus scanReferences(DbgAdapter* adapter,
 
                             if(op.type == ZYDIS_OPERAND_TYPE_MEMORY)
                             {
-                                hasTarget = extractStaticMemoryAddress(instr, op, va, target);
+                                hasTarget = extractStaticMemoryAddress(instr, op, va, target) ||
+                                            extractIndexedStringDisplacement(op, target);
                             }
                             else if(op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !op.imm.is_relative && op.size >= 32)
                             {
@@ -704,7 +729,8 @@ ReferenceScanStatus scanReferences(DbgAdapter* adapter,
                 }
                 else // IntermodularCalls
                 {
-                    if((instr.mnemonic == ZYDIS_MNEMONIC_CALL || instr.mnemonic == ZYDIS_MNEMONIC_JMP) &&
+                    if((instr.mnemonic == ZYDIS_MNEMONIC_CALL || instr.mnemonic == ZYDIS_MNEMONIC_JMP ||
+                            instr.meta.category == ZYDIS_CATEGORY_COND_BR) &&
                             instr.meta.branch_type != ZYDIS_BRANCH_TYPE_FAR &&
                             instr.operand_count_visible >= 1)
                     {
@@ -730,7 +756,10 @@ ReferenceScanStatus scanReferences(DbgAdapter* adapter,
                                         if(inPlt)
                                         {
                                             if(adapter->labelFromAddr(target, lblBuf, sizeof(lblBuf)) && lblBuf[0] != '\0')
-                                                it->second = CachedCallTarget{target, QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf))};
+                                            {
+                                                const QString lbl = QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf));
+                                                it->second = CachedCallTarget{target, lbl, lbl};
+                                            }
                                         }
                                         else
                                         {
@@ -739,7 +768,8 @@ ReferenceScanStatus scanReferences(DbgAdapter* adapter,
                                                     adapter->modBaseFromAddr(target, targetMod) &&
                                                     targetMod != 0 && targetMod != range.moduleBase)
                                             {
-                                                it->second = CachedCallTarget{target, formatCallDestination(adapter, target)};
+                                                const QString lbl = formatCallDestination(adapter, target);
+                                                it->second = CachedCallTarget{target, lbl, lbl};
                                             }
                                         }
                                     }
@@ -747,13 +777,14 @@ ReferenceScanStatus scanReferences(DbgAdapter* adapter,
                                     {
                                         batch.push_back(makeCallMatch(
                                                             va, it->second->destAddress,
-                                                            formatCallDisassembly(instr, it->second->label, false),
+                                                            formatCallDisassembly(instr, it->second->disasmLabel, false),
                                                             range.moduleName, it->second->label));
                                     }
                                 }
                             }
                         }
-                        else if(op0.type == ZYDIS_OPERAND_TYPE_MEMORY && op0.size == 64)
+                        else if((instr.mnemonic == ZYDIS_MNEMONIC_CALL || instr.mnemonic == ZYDIS_MNEMONIC_JMP) &&
+                                op0.type == ZYDIS_OPERAND_TYPE_MEMORY && op0.size == 64)
                         {
                             duint gotAddr = 0;
                             if(extractStaticMemoryAddress(instr, op0, va, gotAddr) &&
@@ -774,13 +805,18 @@ ReferenceScanStatus scanReferences(DbgAdapter* adapter,
                                         {
                                             if(targetMod != range.moduleBase)
                                             {
-                                                it->second = CachedCallTarget{resolved, formatCallDestination(adapter, resolved)};
+                                                const QString destLbl = formatCallDestination(adapter, resolved);
+                                                const QString slotLbl = (adapter->labelFromAddr(gotAddr, lblBuf, sizeof(lblBuf)) && lblBuf[0] == '&')
+                                                                        ? QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf))
+                                                                        : ToPtrString(gotAddr);
+                                                it->second = CachedCallTarget{resolved, destLbl, slotLbl};
                                             }
                                             else if(isUnresolvedLazyGotTarget(adapter, resolved) &&
                                                     adapter->labelFromAddr(gotAddr, lblBuf, sizeof(lblBuf)) &&
                                                     lblBuf[0] == '&')
                                             {
-                                                it->second = CachedCallTarget{gotAddr, QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf))};
+                                                const QString slotLbl = QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf));
+                                                it->second = CachedCallTarget{gotAddr, slotLbl, slotLbl};
                                             }
                                         }
                                     }
@@ -788,14 +824,15 @@ ReferenceScanStatus scanReferences(DbgAdapter* adapter,
                                             adapter->labelFromAddr(gotAddr, lblBuf, sizeof(lblBuf)) &&
                                             lblBuf[0] == '&')
                                     {
-                                        it->second = CachedCallTarget{gotAddr, QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf))};
+                                        const QString slotLbl = QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf));
+                                        it->second = CachedCallTarget{gotAddr, slotLbl, slotLbl};
                                     }
                                 }
                                 if(it->second.has_value())
                                 {
                                     batch.push_back(makeCallMatch(
                                                         va, it->second->destAddress,
-                                                        formatCallDisassembly(instr, it->second->label, true),
+                                                        formatCallDisassembly(instr, it->second->disasmLabel, true),
                                                         range.moduleName, it->second->label));
                                 }
                             }
@@ -823,7 +860,8 @@ ReferenceScanStatus scanReferences(DbgAdapter* adapter,
                                         adapter->modBaseFromAddr(resolved, targetMod) &&
                                         targetMod != 0 && targetMod != range.moduleBase)
                                 {
-                                    it->second = CachedCallTarget{resolved, formatCallDestination(adapter, resolved)};
+                                    const QString lbl = formatCallDestination(adapter, resolved);
+                                    it->second = CachedCallTarget{resolved, lbl, lbl};
                                 }
                             }
                             if(it->second.has_value())

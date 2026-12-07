@@ -81,13 +81,23 @@ MainWindow::MainWindow(const QString & settingsPath, QWidget* parent)
     connect(mAdapter, &DbgAdapter::registersUpdated, this, [this](const REGDUMP & dump)
     {
         mRegisters->setRegisters(&dump);
+    }, Qt::QueuedConnection);
+    connect(mAdapter, &DbgAdapter::registerEdited, this, [this](const REGDUMP & dump)
+    {
         if(mAdapter->isActive() && !Bridge::getBridge()->mIsRunning)
         {
-            if(dump.regcontext.cip != 0 && dump.regcontext.cip != Bridge::getBridge()->mLastCip)
+            if(dump.regcontext.cip != Bridge::getBridge()->mLastCip)
             {
                 Bridge::getBridge()->setDebugState(paused, dump.regcontext.cip);
-                mDisassembly->disassembleAtSlot(dump.regcontext.cip, dump.regcontext.cip);
-                mDisassembly->gotoAddress(dump.regcontext.cip);
+                if(dump.regcontext.cip != 0)
+                {
+                    mDisassembly->disassembleAtSlot(dump.regcontext.cip, dump.regcontext.cip);
+                    mDisassembly->gotoAddress(dump.regcontext.cip);
+                }
+                else
+                {
+                    mDisassembly->reloadData();
+                }
             }
             else
             {
@@ -402,6 +412,11 @@ void MainWindow::setupMenus()
             mTabWidget->setCurrentWidget(tab);
             if(tab == mSymbolView)
                 mSymbolView->focusModuleList();
+            else if(tab == mReferencesView)
+            {
+                if(auto* view = mReferencesView->currentReferenceView())
+                    view->focusSearchBox();
+            }
         });
         action->setShortcut(ConfigShortcut(shortcut));
     };
@@ -939,7 +954,11 @@ void MainWindow::startReferenceSearch(const ReferenceSearchKind kind, const Refe
 
     const duint anchor = anchorAddress != 0 ? anchorAddress : currentDisasmAnchor();
     if(mReferencesView->startSearch(kind, scope, anchor, anchorSize))
+    {
         mTabWidget->setCurrentWidget(mReferencesView);
+        if(auto* view = mReferencesView->currentReferenceView())
+            view->focusSearchBox();
+    }
 }
 
 void MainWindow::onDisassemblyContextMenu(const QPoint & pos)

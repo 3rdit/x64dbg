@@ -16,7 +16,9 @@
 
 class Architecture;
 class QAction;
+class QCheckBox;
 class QLabel;
+class QLineEdit;
 class QMenu;
 class QProgressBar;
 class QPushButton;
@@ -78,6 +80,9 @@ private:
         qint64 elapsedMs = 0;
     };
 
+    ReferenceView(Architecture* architecture, DbgAdapter* adapter,
+                  ReferenceSearchKind kind, SearchList* searchList, QWidget* parent);
+
     void setupColumns();
     void setupActions();
     void finishScan(ReferenceScanStatus status, bool noRanges, qint64 elapsedMs);
@@ -91,13 +96,15 @@ private:
     ReferenceSearchKind mKind;
     Table* mMainTable = nullptr;
     Table* mSearchTable = nullptr;
+    SearchList* mRefSearchList = nullptr;
+    QLineEdit* mSearchBox = nullptr;
+    QCheckBox* mRegexBox = nullptr;
 
     QProgressBar* mProgress = nullptr;
     QPushButton* mCancelButton = nullptr;
     QLabel* mCountLabel = nullptr;
     QTimer* mDrainTimer = nullptr;
-    QElapsedTimer mLastFilterRefresh;
-    bool mFilterDirty = false;
+    bool mFilterNeedsFullRefresh = false;
 
     QAction* mFollowDisasmAction = nullptr;
     QAction* mFollowDisasmAndDumpAction = nullptr;

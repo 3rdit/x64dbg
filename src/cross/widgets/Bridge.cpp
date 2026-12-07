@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <QGuiApplication>
 #include <QClipboard>
 #include <QThread>
@@ -545,14 +546,15 @@ static BridgeStringKind detectDirectStringFromProbe(MemoryProvider* mem, duint a
         const uint8_t* probe, size_t probeLen, size_t probeCap,
         std::string & body, size_t maxBody)
 {
-    constexpr size_t kFullReadBytes = 1024;
+    constexpr size_t kFullUtf8ReadBytes = MAX_STRING_SIZE;
+    constexpr size_t kFullUtf16ReadBytes = MAX_STRING_SIZE * 2;
     bool hitNul = false;
 
     if(parseUtf8String(probe, probeLen, probeLen == probeCap, hitNul, body, maxBody))
     {
         if(hitNul || probeLen < probeCap)
             return BridgeStringKind::Utf8;
-        uint8_t full[kFullReadBytes];
+        uint8_t full[kFullUtf8ReadBytes];
         const size_t fullLen = readAvailableMemory(mem, addr, full, sizeof(full));
         if(fullLen >= 2 && parseUtf8String(full, fullLen, fullLen == sizeof(full), hitNul, body, maxBody))
             return BridgeStringKind::Utf8;
@@ -562,7 +564,7 @@ static BridgeStringKind detectDirectStringFromProbe(MemoryProvider* mem, duint a
     {
         if(hitNul || probeLen < probeCap)
             return BridgeStringKind::Utf16Le;
-        uint8_t full[kFullReadBytes];
+        uint8_t full[kFullUtf16ReadBytes];
         const size_t fullLen = readAvailableMemory(mem, addr, full, sizeof(full));
         if(fullLen >= 4 && parseUtf16LeString(full, fullLen, fullLen == sizeof(full), hitNul, body, maxBody))
             return BridgeStringKind::Utf16Le;
@@ -659,13 +661,16 @@ bool DbgGetCommentAt(duint addr, char* comment)
     const uint8_t opCount = std::min<uint8_t>(zydis.OpCount(), 3);
 
     std::string result;
+    std::vector<std::string> seenEntries;
+    seenEntries.reserve(opCount);
     char stringText[MAX_STRING_SIZE];
     char labelText[MAX_LABEL_SIZE];
 
-    auto appendEntry = [&result](const std::string & entry)
+    auto appendEntry = [&result, &seenEntries](const std::string & entry)
     {
-        if(entry.empty() || result.find(entry) != std::string::npos)
+        if(entry.empty() || std::find(seenEntries.begin(), seenEntries.end(), entry) != seenEntries.end())
             return;
+        seenEntries.push_back(entry);
         if(!result.empty())
             result.append(", ");
         result.append(entry);
@@ -811,6 +816,14 @@ bool DbgGetCommentAt(duint addr, char* comment)
     size_t copyLen = std::min(result.size(), maxPayload);
     while(copyLen > 0 && copyLen < result.size() && (static_cast<unsigned char>(result[copyLen]) & 0xC0) == 0x80)
         --copyLen;
+    if(copyLen < result.size())
+    {
+        size_t backslashes = 0;
+        for(size_t k = copyLen; k > 0 && result[k - 1] == '\\'; --k)
+            ++backslashes;
+        if((backslashes & 1u) != 0 && copyLen > 0)
+            --copyLen;
+    }
     std::memcpy(comment + 1, result.data(), copyLen);
     comment[1 + copyLen] = '\0';
     return true;
@@ -1178,13 +1191,61 @@ LOOPTYPE DbgGetLoopTypeAt(duint addr, int depth)
 
 duint DbgGetBranchDestination(duint addr)
 {
-    uint8_t data[MAX_DISASM_BUFFER];
-    if(!DbgMemRead(addr, data, sizeof(data)))
+    MemoryProvider* mem = gMemory.load();
+    uint8_t data[MAX_DISASM_BUFFER] = {};
+    const size_t len = readAvailableMemory(mem, addr, data, sizeof(data));
+    if(len == 0)
         return 0;
-    Zydis zydis(sizeof(duint) == 8); // TODO: architecture plumbed per-caller
-    if(!zydis.Disassemble(addr, data))
+
+    const bool is64 = mem->is64Bit();
+    thread_local bool zydisIs64 = true;
+    thread_local Zydis zydis(true);
+    if(zydisIs64 != is64)
+    {
+        zydis.Reset(is64);
+        zydisIs64 = is64;
+    }
+    if(!zydis.Disassemble(addr, data, len))
         return 0;
-    return zydis.BranchDestination();
+    if(const duint direct = zydis.BranchDestination(); direct != 0)
+        return direct;
+
+    // Resolve static indirect call/jmp targets such as -fno-plt `call qword ptr [rip + got]`.
+    if((zydis.IsCall() || zydis.IsJump()) && zydis.OpCount() >= 1)
+    {
+        const auto & op = zydis[0];
+        if(op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                op.mem.segment != ZYDIS_REGISTER_FS && op.mem.segment != ZYDIS_REGISTER_GS &&
+                op.mem.index == ZYDIS_REGISTER_NONE)
+        {
+            duint ea = 0;
+            bool hasEa = false;
+            if(op.mem.base == ZYDIS_REGISTER_RIP)
+            {
+                ea = addr + zydis.Size() + static_cast<duint>(op.mem.disp.value);
+                hasEa = true;
+            }
+            else if(op.mem.base == ZYDIS_REGISTER_EIP)
+            {
+                ea = (addr + zydis.Size() + static_cast<duint>(op.mem.disp.value)) & 0xFFFFFFFFu;
+                hasEa = true;
+            }
+            else if(op.mem.base == ZYDIS_REGISTER_NONE && op.mem.disp.has_displacement)
+            {
+                ea = is64 ? static_cast<duint>(op.mem.disp.value)
+                     : (static_cast<duint>(op.mem.disp.value) & 0xFFFFFFFFu);
+                hasEa = true;
+            }
+            const size_t ptrSize = is64 ? sizeof(uint64_t) : sizeof(uint32_t);
+            if(hasEa && ea >= 0x1000 && mem->isValidPtr(ea))
+            {
+                duint target = 0;
+                if(mem->read(ea, &target, ptrSize))
+                    return target;
+            }
+        }
+    }
+    return 0;
 }
 
 bool DbgIsJumpGoingToExecute(duint addr)

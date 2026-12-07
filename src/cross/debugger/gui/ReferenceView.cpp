@@ -5,6 +5,7 @@
 #include <MiscUtil.h>
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QCoreApplication>
 #include <QEvent>
 #include <QHBoxLayout>
@@ -26,9 +27,12 @@
 
 namespace
 {
+    constexpr duint kColAddress = 0;
+
     enum StringRefColumn
     {
         ColStrAddress = 0,
+        ColStrModule,
         ColStrDisasm,
         ColStrTargetAddress,
         ColStrText,
@@ -46,7 +50,6 @@ namespace
     constexpr size_t kDrainChunkSize = 4096;
     constexpr size_t kMaxRowsPerDrainTick = 32768;
     constexpr qint64 kDrainBudgetMs = 8;
-    constexpr qint64 kFilterRefreshThrottleMs = 400;
     constexpr size_t kBulkBreakpointConfirmThreshold = 256;
     constexpr unsigned long kRetireWaitMs = 5000;
 
@@ -54,6 +57,12 @@ namespace
     {
         for(auto* timer : view->findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly))
             timer->stop();
+    }
+
+    bool hasActiveViewTimer(SearchListView* view)
+    {
+        const auto timers = view->findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly);
+        return std::ranges::any_of(timers, [](const QTimer* timer) { return timer->isActive(); });
     }
 }
 
@@ -95,27 +104,42 @@ public:
 
         for(auto & match : chunk)
         {
-            std::vector<CellData> row(4);
             if(mKind == ReferenceSearchKind::StringReferences)
             {
+                std::vector<CellData> row(5);
                 row[ColStrAddress].text = std::move(match.addressText);
                 row[ColStrAddress].userdata = match.address;
+                row[ColStrModule].text = std::move(match.module);
                 row[ColStrDisasm].text = std::move(match.disasm);
                 row[ColStrTargetAddress].text = std::move(match.targetAddressText);
                 row[ColStrTargetAddress].userdata = match.targetAddress;
                 row[ColStrText].text = std::move(match.info);
+                mData.push_back(std::move(row));
             }
             else
             {
+                std::vector<CellData> row(4);
                 row[ColCallAddress].text = std::move(match.addressText);
                 row[ColCallAddress].userdata = match.address;
                 row[ColCallModule].text = std::move(match.module);
                 row[ColCallDisasm].text = std::move(match.disasm);
                 row[ColCallDest].text = std::move(match.info);
                 row[ColCallDest].userdata = match.targetAddress;
+                mData.push_back(std::move(row));
             }
-            mData.push_back(std::move(row));
         }
+    }
+
+    void appendRows(std::vector<std::vector<CellData>> && newRows)
+    {
+        if(newRows.empty())
+            return;
+        const size_t newSize = mData.size() + newRows.size();
+        if(mData.capacity() < newSize)
+            mData.reserve(std::max(newSize, mData.capacity() * 2));
+        for(auto & row : newRows)
+            mData.push_back(std::move(row));
+        commitAppendedRows();
     }
 
     void commitAppendedRows()
@@ -153,7 +177,7 @@ public:
         if(column >= mColumnSortFunctions.size() || mData.size() < 2)
             return;
 
-        const bool numericCol = (column == ColStrAddress) ||
+        const bool numericCol = (column == kColAddress) ||
                                 (mKind == ReferenceSearchKind::StringReferences && column == ColStrTargetAddress);
         const auto & sortFn = mColumnSortFunctions[column];
         auto rowLess = [column, ascending, numericCol, &sortFn](const auto & a, const auto & b) -> bool
@@ -188,9 +212,18 @@ public:
                 }
                 return 0;
             };
-            mSelection.firstSelectedIndex = remap(mSelection.firstSelectedIndex);
-            mSelection.fromIndex = mSelection.firstSelectedIndex;
-            mSelection.toIndex = mSelection.firstSelectedIndex;
+            const duint mapped = remap(mSelection.firstSelectedIndex);
+            const bool changed = (mSelection.firstSelectedIndex != mapped ||
+                                  mSelection.fromIndex != mapped ||
+                                  mSelection.toIndex != mapped);
+            mSelection.firstSelectedIndex = mapped;
+            mSelection.fromIndex = mapped;
+            mSelection.toIndex = mapped;
+            if(changed)
+            {
+                accessibilitySelectionChanged();
+                emit selectionChanged(mapped);
+            }
         }
     }
 
@@ -203,8 +236,8 @@ protected:
         const duint row = getTableOffset() + getIndexOffsetFromY(transY(y));
         if(row >= getRowCount())
             return 0;
-        if(col == ColStrAddress)
-            return getCellUserdata(row, ColStrAddress);
+        if(col == kColAddress)
+            return getCellUserdata(row, kColAddress);
         if(mKind == ReferenceSearchKind::IntermodularCalls && col == ColCallDest)
         {
             const duint dest = getCellUserdata(row, ColCallDest);
@@ -232,15 +265,28 @@ public:
 
     void filter(const QString & filter, const FilterType type, const duint startColumn) override
     {
+        mRefSearchList->replaceRows(matchRows(0, filter, type, startColumn));
+    }
+
+    bool appendFiltered(const size_t fromRow, const QString & filter, const FilterType type, const duint startColumn)
+    {
+        auto matched = matchRows(fromRow, filter, type, startColumn);
+        if(matched.empty())
+            return false;
+        mRefSearchList->appendRows(std::move(matched));
+        return true;
+    }
+
+private:
+    [[nodiscard]] Table::RowList matchRows(const size_t fromRow, const QString & filter,
+                                           const FilterType type, const duint startColumn) const
+    {
         const auto & srcRows = mRefList->rows();
         const auto colCount = static_cast<size_t>(mRefList->getColumnCount());
         const auto startCol = static_cast<size_t>(startColumn);
         Table::RowList matched;
-        if(startCol >= colCount || srcRows.empty())
-        {
-            mRefSearchList->replaceRows(std::move(matched));
-            return;
-        }
+        if(startCol >= colCount || fromRow >= srcRows.size())
+            return matched;
 
         if(type == FilterRegexCaseSensitive || type == FilterRegexCaseInsensitive)
         {
@@ -249,12 +295,10 @@ public:
                 opts |= QRegularExpression::CaseInsensitiveOption;
             const QRegularExpression regex(filter, opts);
             if(!regex.isValid())
+                return matched;
+            for(size_t r = fromRow; r < srcRows.size(); ++r)
             {
-                mRefSearchList->replaceRows(std::move(matched));
-                return;
-            }
-            for(const auto & row : srcRows)
-            {
+                const auto & row = srcRows[r];
                 const size_t limit = std::min(colCount, row.size());
                 for(size_t c = startCol; c < limit; ++c)
                 {
@@ -274,8 +318,9 @@ public:
                                             type == FilterContainsTextCaseSensitive)
                                            ? Qt::CaseSensitive
                                            : Qt::CaseInsensitive;
-            for(const auto & row : srcRows)
+            for(size_t r = fromRow; r < srcRows.size(); ++r)
             {
+                const auto & row = srcRows[r];
                 const size_t limit = std::min(colCount, row.size());
                 for(size_t c = startCol; c < limit; ++c)
                 {
@@ -290,29 +335,44 @@ public:
                 }
             }
         }
-
-        mRefSearchList->replaceRows(std::move(matched));
+        return matched;
     }
 
-private:
     Table* mRefList;
     Table* mRefSearchList;
 };
 
 ReferenceView::ReferenceView(Architecture* architecture, DbgAdapter* adapter,
                              const ReferenceSearchKind kind, QWidget* parent)
-    : StdSearchListView(parent, true, false,
-                        new SearchList(new Table(kind), new Table(kind)))
+    : ReferenceView(architecture, adapter, kind,
+                    new SearchList(new Table(kind), new Table(kind)), parent)
+{
+}
+
+ReferenceView::ReferenceView(Architecture* architecture, DbgAdapter* adapter,
+                             const ReferenceSearchKind kind, SearchList* searchList, QWidget* parent)
+    : StdSearchListView(parent, true, false, searchList)
     , mAdapter(adapter)
     , mKind(kind)
     , mMainTable(dynamic_cast<Table*>(stdList()))
     , mSearchTable(dynamic_cast<Table*>(stdSearchList()))
+    , mRefSearchList(searchList)
 {
     enableMultiSelection(true);
     setAddressColumn(0, false);
     stdList()->setAddressLabel(false);
     stdSearchList()->setAddressLabel(false);
     setupColumns();
+
+    mSearchBox = findChild<QLineEdit*>();
+    for(auto* cb : findChildren<QCheckBox*>())
+    {
+        if(cb->isTristate())
+        {
+            mRegexBox = cb;
+            break;
+        }
+    }
 
     auto* progressBarRow = new QWidget(this);
     auto* progressLayout = new QHBoxLayout(progressBarRow);
@@ -363,8 +423,8 @@ ReferenceView::ReferenceView(Architecture* architecture, DbgAdapter* adapter,
         if(mSearchTable->getRowCount() > 0)
             mSearchTable->scrollSelect(mSearchTable->getInitialSelection());
     });
-    if(auto* searchBox = findChild<QLineEdit*>())
-        connect(searchBox, &QLineEdit::textEdited, this, [this] { dismissPopups(); });
+    if(mSearchBox)
+        connect(mSearchBox, &QLineEdit::textEdited, this, [this] { dismissPopups(); });
 
     mDrainTimer = new QTimer(this);
     mDrainTimer->setInterval(kDrainIntervalMs);
@@ -401,10 +461,11 @@ void ReferenceView::setupColumns()
     if(mKind == ReferenceSearchKind::StringReferences)
     {
         addColumnAt(addrWidth, tr("Address"), true, {}, StdTable::SortBy::AsHex);
+        addColumnAt(8 + charwidth * 20, tr("Module"), true);
         addColumnAt(8 + charwidth * 48, tr("Disassembly"), true);
         addColumnAt(addrWidth, tr("String Address"), true, {}, StdTable::SortBy::AsHex);
         addColumnAt(8 + charwidth * 64, tr("String"), true);
-        setSearchStartCol(ColStrTargetAddress);
+        setSearchStartCol(0);
     }
     else
     {
@@ -412,7 +473,7 @@ void ReferenceView::setupColumns()
         addColumnAt(8 + charwidth * 20, tr("Module"), true);
         addColumnAt(8 + charwidth * 48, tr("Disassembly"), true);
         addColumnAt(8 + charwidth * 40, tr("Destination"), true);
-        setSearchStartCol(ColCallModule);
+        setSearchStartCol(0);
     }
 }
 
@@ -490,8 +551,8 @@ void ReferenceView::startSearch(const ReferenceSearchScope scope, const duint an
     mPending = std::make_shared<PendingState>();
     mScanning = true;
     mMainTable->setStreaming(true);
-    mFilterDirty = false;
-    mLastFilterRefresh.start();
+    mSearchTable->setStreaming(true);
+    mFilterNeedsFullRefresh = false;
 
     mProgress->setValue(0);
     mProgress->setFormat(tr("Preparing..."));
@@ -591,14 +652,15 @@ QThread* ReferenceView::takeWorker()
     stopViewTimers(this);
     mScanning = false;
     mMainTable->setStreaming(false);
+    mSearchTable->setStreaming(false);
     mPending.reset();
     return std::exchange(mWorker, nullptr);
 }
 
 void ReferenceView::focusSearchBox()
 {
-    if(auto* searchBox = findChild<QLineEdit*>())
-        searchBox->setFocus();
+    if(mSearchBox)
+        mSearchBox->setFocus();
 }
 
 bool ReferenceView::isScanning() const
@@ -620,6 +682,7 @@ void ReferenceView::drainPending()
     }
 
     const bool wasEmpty = mMainTable->getRowCount() == 0;
+    const size_t prevRowCount = mMainTable->rows().size();
     size_t drained = 0;
 
     QString taskName;
@@ -684,23 +747,37 @@ void ReferenceView::drainPending()
             mMainTable->setSingleSelection(0);
             mMainTable->setTableOffset(0);
         }
-        mFilterDirty = true;
-    }
 
-    if(mFilterDirty)
-    {
-        auto* searchBox = findChild<QLineEdit*>();
-        const bool filtering = mCurList == stdSearchList() || (searchBox && !searchBox->text().isEmpty());
-        const bool popupOpen = QApplication::activePopupWidget() != nullptr;
-        if(filtering && !popupOpen && mLastFilterRefresh.elapsed() >= kFilterRefreshThrottleMs)
+        // Incrementally filter only the newly appended rows so live browsing never snaps scroll/selection.
+        const bool filtering = mCurList == stdSearchList() && mSearchBox && !mSearchBox->text().isEmpty();
+        if(filtering && mRefSearchList)
         {
-            refreshSearchList();
-            mLastFilterRefresh.restart();
-            mFilterDirty = false;
+            if(hasActiveViewTimer(this))
+            {
+                mFilterNeedsFullRefresh = true;
+            }
+            else
+            {
+                auto filterType = AbstractSearchList::FilterContainsTextCaseInsensitive;
+                if(mRegexBox)
+                {
+                    if(mRegexBox->checkState() == Qt::PartiallyChecked)
+                        filterType = AbstractSearchList::FilterRegexCaseInsensitive;
+                    else if(mRegexBox->checkState() == Qt::Checked)
+                        filterType = AbstractSearchList::FilterRegexCaseSensitive;
+                }
+                const bool searchWasEmpty = mSearchTable->getRowCount() == 0;
+                if(mRefSearchList->appendFiltered(prevRowCount, mSearchBox->text(), filterType, 0) &&
+                        searchWasEmpty && mSearchTable->getRowCount() > 0)
+                {
+                    mSearchTable->setSingleSelection(0);
+                    mSearchTable->setTableOffset(0);
+                }
+            }
         }
-        else if(!filtering)
+        else if(mSearchBox && !mSearchBox->text().isEmpty())
         {
-            mFilterDirty = false;
+            mFilterNeedsFullRefresh = true;
         }
     }
 
@@ -747,12 +824,12 @@ void ReferenceView::finishScan(const ReferenceScanStatus status, const bool noRa
 
     dismissPopups();
     mMainTable->finishAppending();
+    mSearchTable->finishAppending();
 
-    auto* searchBox = findChild<QLineEdit*>();
-    if(mCurList == stdSearchList() || (searchBox && !searchBox->text().isEmpty()))
+    if(mFilterNeedsFullRefresh && mSearchBox && !mSearchBox->text().isEmpty())
     {
         refreshSearchList();
-        mFilterDirty = false;
+        mFilterNeedsFullRefresh = false;
     }
 
     const bool cancelled = (status == ReferenceScanStatus::Cancelled);
@@ -841,7 +918,7 @@ duint ReferenceView::primaryRowAddress(duint & rowOut) const
     if(row >= mCurList->getRowCount())
         return 0;
     rowOut = row;
-    return mCurList->getCellUserdata(row, ColStrAddress);
+    return mCurList->getCellUserdata(row, kColAddress);
 }
 
 void ReferenceView::onContextMenu(QMenu* menu)
@@ -957,7 +1034,7 @@ void ReferenceView::onToggleBreakpoint()
     addrs.reserve(rows.size());
     for(const duint row : rows)
     {
-        const duint addr = mCurList->getCellUserdata(row, ColStrAddress);
+        const duint addr = mCurList->getCellUserdata(row, kColAddress);
         if(addr != 0 && seen.insert(addr).second)
             addrs.push_back(addr);
     }
@@ -987,7 +1064,7 @@ void ReferenceView::onSetBreakpointAll()
     addrs.reserve(static_cast<size_t>(rows));
     for(duint r = 0; r < rows; ++r)
     {
-        const duint addr = mCurList->getCellUserdata(r, ColStrAddress);
+        const duint addr = mCurList->getCellUserdata(r, kColAddress);
         if(addr != 0 && seen.insert(addr).second)
             addrs.push_back(addr);
     }
@@ -1016,7 +1093,7 @@ void ReferenceView::onRemoveBreakpointAll()
     std::vector<duint> addrs;
     for(duint r = 0; r < rows; ++r)
     {
-        const duint addr = mCurList->getCellUserdata(r, ColStrAddress);
+        const duint addr = mCurList->getCellUserdata(r, kColAddress);
         if(addr != 0 && seen.insert(addr).second && mAdapter->hasBreakpoint(addr))
             addrs.push_back(addr);
     }
@@ -1039,7 +1116,7 @@ void ReferenceView::onCopyAddress()
 {
     QStringList lines;
     for(const duint row : selectedRows())
-        lines.push_back(mCurList->getCellContent(row, ColStrAddress));
+        lines.push_back(mCurList->getCellContent(row, kColAddress));
     if(!lines.isEmpty())
         Bridge::CopyToClipboard(lines.join(QLatin1Char('\n')));
 }
