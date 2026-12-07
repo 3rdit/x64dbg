@@ -3,9 +3,11 @@
 #include <ElfBug/elf/ElfImage.h>
 #include <ElfBug/types/ImageId.h>
 #include <sys/types.h>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -45,7 +47,9 @@ namespace ElfBug
         const std::string mDebugRoot;
         const std::string mDebuginfodCacheDir;
         mutable std::mutex mMutex;
+        std::condition_variable mCv;
         std::map<ImageId, ResolvedImage> mImages;
+        std::set<ImageId> mInFlight;
         uint64_t mGeneration = 0;
         // Set by EPERM, the capability check that refuses every mapping; EACCES is about one file.
         bool mMapFilesDenied = false;

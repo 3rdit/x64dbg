@@ -148,6 +148,7 @@ namespace
         copyString(page.section, sizeof(page.section), row.section);
         copyString(page.sections, sizeof(page.sections), row.sections);
         copyString(page.info, sizeof(page.info), row.info);
+        page.executable_code = row.executableCode;
         return page;
     }
 

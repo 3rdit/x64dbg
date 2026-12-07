@@ -100,6 +100,7 @@ typedef struct
     char section[ELFBUG_SECTION_NAME_SIZE]; // largest section in the row, empty outside module images
     char sections[ELFBUG_MEMORY_INFO_SIZE]; // quoted sections overlapping the row, empty if none
     char info[ELFBUG_MEMORY_INFO_SIZE];
+    bool executable_code; // true for readable+executable regions and SHF_EXECINSTR sections
 } ElfBugMemoryPage;
 
 typedef enum
@@ -323,7 +324,8 @@ std::vector<T> ElfBugCollect(uint32_t capacity, Fill fill)
             items.resize(total);
             break;
         }
-        capacity = total;
+        const uint32_t headroom = total / 4 + 16;
+        capacity = (total <= UINT32_MAX - headroom) ? (total + headroom) : total;
     }
     return items;
 }
@@ -347,7 +349,7 @@ inline std::vector<pid_t> ElfBugThreadIds(const ElfBugDebugger* dbg)
 inline std::vector<ElfBugMemoryPage> ElfBugMemoryMap(const ElfBugDebugger* dbg, const bool sectionView)
 {
     // Counting builds every row anyway, so start from a guess instead of asking for the count first.
-    constexpr uint32_t kFirstGuess = 1024;
+    constexpr uint32_t kFirstGuess = 2048;
     return ElfBugCollect<ElfBugMemoryPage>(kFirstGuess, [dbg, sectionView](ElfBugMemoryPage* pages, const uint32_t capacity)
     {
         return ElfBugGetMemoryMap(dbg, sectionView, pages, capacity);

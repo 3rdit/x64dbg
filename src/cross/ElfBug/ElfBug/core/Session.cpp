@@ -55,9 +55,26 @@ namespace ElfBug
             const pid_t pid = Pid();
             if(pid > 0)
             {
-                std::unique_lock lock(mMapMutex);
-                if(IsActive() && Pid() == pid)
-                    mMemoryMap.Rebuild(pid, mThreadPointers);
+                MemoryMap rebuilt;
+                std::vector<ThreadPointers> threads;
+                {
+                    std::shared_lock lock(mMapMutex);
+                    if(IsActive() && !IsPaused() && Pid() == pid)
+                    {
+                        rebuilt = mMemoryMap;
+                        threads = mThreadPointers;
+                    }
+                }
+                if(IsActive() && !IsPaused() && Pid() == pid)
+                {
+                    rebuilt.Rebuild(pid, threads);
+                    std::unique_lock lock(mMapMutex);
+                    if(IsActive() && !IsPaused() && Pid() == pid)
+                    {
+                        rebuilt.InheritResolvedImages(mMemoryMap);
+                        mMemoryMap = std::move(rebuilt);
+                    }
+                }
             }
         }
         ResolveImages(false);
@@ -172,7 +189,7 @@ namespace ElfBug
         const auto images = mImages.Load(pid, generation, requests);
         std::unique_lock lock(mMapMutex);
         if(generation == mImages.Generation())
-            return mMemoryMap.AttachImages(images);
+            return mMemoryMap.AttachImages(images, IsPaused());
         return false;
     }
 

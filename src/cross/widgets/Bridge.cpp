@@ -50,10 +50,16 @@ void DbgSetMemoryProvider(MemoryProvider* provider)
 // BRIDGE
 
 static std::atomic<SettingsProvider*> gSettings{nullptr};
+static std::atomic<bool> gOnlyCipAutoComments{false};
 
 void BridgeSetSettingsProvider(SettingsProvider* provider)
 {
     gSettings.store(provider, std::memory_order_release);
+}
+
+void BridgeSetOnlyCipAutoComments(const bool enabled)
+{
+    gOnlyCipAutoComments.store(enabled, std::memory_order_relaxed);
 }
 
 bool BridgeSettingGet(const char* section, const char* key, char* value)
@@ -107,6 +113,8 @@ bool BridgeSettingSetUint(const char* section, const char* key, duint value)
 {
     if(!section || section[0] == '\0' || !key || key[0] == '\0')
         return false;
+    if(std::strcmp(section, "Disassembler") == 0 && std::strcmp(key, "OnlyCipAutoComments") == 0)
+        gOnlyCipAutoComments.store(value != 0, std::memory_order_relaxed);
     char setting[32] = "";
     std::snprintf(setting, sizeof(setting), "%llX", static_cast<unsigned long long>(value));
     return BridgeSettingSet(section, key, setting);
@@ -627,12 +635,20 @@ bool DbgGetCommentAt(duint addr, char* comment)
     if(codeLen == 0)
         return false;
 
-    thread_local Zydis zydis(sizeof(duint) == 8);
+    const bool is64 = mem->is64Bit();
+    thread_local bool zydisIs64 = true;
+    thread_local Zydis zydis(true);
+    if(zydisIs64 != is64)
+    {
+        zydis.Reset(is64);
+        zydisIs64 = is64;
+    }
     if(!zydis.Disassemble(addr, code, codeLen) || zydis.IsNop())
         return false;
 
-    bool getregs = true;
-    if(Configuration::instance() && Configuration::instance()->getBool("Disassembler", "OnlyCipAutoComments"))
+    constexpr duint kMinProbeAddress = 0x1000;
+    bool getregs = mem->isPaused();
+    if(getregs && gOnlyCipAutoComments.load(std::memory_order_relaxed))
     {
         duint cip = 0;
         getregs = mem->readRegister("cip", cip) && cip == addr;
@@ -683,7 +699,7 @@ bool DbgGetCommentAt(duint addr, char* comment)
                     entry.append(escaped);
                     entry.push_back('\'');
                 }
-                else if(DbgGetStringAt(constant, stringText))
+                else if(constant >= kMinProbeAddress && DbgGetStringAt(mem, constant, stringText))
                 {
                     entry = opText + ":" + stringText;
                 }
@@ -694,16 +710,21 @@ bool DbgGetCommentAt(duint addr, char* comment)
             const auto & memOp = op.mem;
             const bool needsSegBase = (memOp.segment == ZYDIS_REGISTER_FS || memOp.segment == ZYDIS_REGISTER_GS);
             const bool isStaticMem = !needsSegBase && memOp.index == ZYDIS_REGISTER_NONE
-                                     && (memOp.base == ZYDIS_REGISTER_RIP || memOp.base == ZYDIS_REGISTER_NONE);
+                                     && (memOp.base == ZYDIS_REGISTER_RIP || memOp.base == ZYDIS_REGISTER_EIP || memOp.base == ZYDIS_REGISTER_NONE);
 
             if(isStaticMem)
             {
                 if(isBranch)
                     continue;
-                const duint targetAddr = (memOp.base == ZYDIS_REGISTER_RIP)
-                                         ? (addr + zydis.Size() + static_cast<duint>(memOp.disp.value))
-                                         : static_cast<duint>(memOp.disp.value);
-                if(DbgGetStringAt(targetAddr, stringText))
+                duint targetAddr = 0;
+                if(memOp.base == ZYDIS_REGISTER_RIP)
+                    targetAddr = addr + zydis.Size() + static_cast<duint>(memOp.disp.value);
+                else if(memOp.base == ZYDIS_REGISTER_EIP)
+                    targetAddr = (addr + zydis.Size() + static_cast<duint>(memOp.disp.value)) & 0xFFFFFFFFu;
+                else
+                    targetAddr = is64 ? static_cast<duint>(memOp.disp.value)
+                                 : (static_cast<duint>(memOp.disp.value) & 0xFFFFFFFFu);
+                if(targetAddr >= kMinProbeAddress && DbgGetStringAt(mem, targetAddr, stringText))
                 {
                     const std::string opText = formatAutoCommentOperandText(zydis, i);
                     if(!opText.empty())
@@ -733,7 +754,7 @@ bool DbgGetCommentAt(duint addr, char* comment)
                     }
                     return val;
                 }));
-                if(regFailed || ea == 0)
+                if(regFailed || ea < kMinProbeAddress)
                     continue;
 
                 const std::string opText = formatAutoCommentOperandText(zydis, i);
@@ -744,19 +765,19 @@ bool DbgGetCommentAt(duint addr, char* comment)
                 {
                     const size_t readBytes = std::min<size_t>(op.size / 8, sizeof(duint));
                     duint memValue = 0;
-                    if(mem->isValidPtr(ea) && mem->read(ea, &memValue, readBytes) && memValue != 0)
+                    if(mem->isValidPtr(ea) && mem->read(ea, &memValue, readBytes) && memValue >= kMinProbeAddress)
                     {
-                        if(!isBranch && DbgGetStringAt(memValue, stringText))
+                        if(!isBranch && DbgGetStringAt(mem, memValue, stringText))
                             entry = "[" + opText + "]:" + stringText;
-                        else if(mem->labelFromAddr(memValue, labelText, sizeof(labelText)))
+                        else if(mem->labelFromAddr(memValue, labelText, sizeof(labelText)) && labelText[0] != '\0')
                             entry = "[" + opText + "]:" + labelText;
                     }
                 }
                 if(entry.empty())
                 {
-                    if(!isBranch && DbgGetStringAt(ea, stringText))
+                    if(!isBranch && DbgGetStringAt(mem, ea, stringText))
                         entry = opText + ":" + stringText;
-                    else if(mem->labelFromAddr(ea, labelText, sizeof(labelText)))
+                    else if(mem->labelFromAddr(ea, labelText, sizeof(labelText)) && labelText[0] != '\0')
                         entry = opText + ":" + labelText;
                 }
             }
@@ -767,15 +788,15 @@ bool DbgGetCommentAt(duint addr, char* comment)
                 continue;
             const char* regName = zydis.RegName(op.reg.value);
             duint val = 0;
-            if(!regName || !mem->readRegister(regName, val) || val == 0)
+            if(!regName || !mem->readRegister(regName, val) || val < kMinProbeAddress)
                 continue;
 
             const std::string opText = formatAutoCommentOperandText(zydis, i);
             if(opText.empty())
                 continue;
-            if(!isBranch && DbgGetStringAt(val, stringText))
+            if(!isBranch && DbgGetStringAt(mem, val, stringText))
                 entry = opText + ":" + stringText;
-            else if(mem->labelFromAddr(val, labelText, sizeof(labelText)))
+            else if(mem->labelFromAddr(val, labelText, sizeof(labelText)) && labelText[0] != '\0')
                 entry = opText + ":" + labelText;
         }
 
@@ -835,45 +856,47 @@ bool DbgMemIsValidReadPtr(duint addr)
     return gMemory.load()->isValidPtr(addr);
 }
 
-bool DbgGetStringAt(duint addr, char* str)
+bool DbgGetStringAt(MemoryProvider* mem, duint addr, char* str)
 {
-    if(!addr || !str)
+    if(!mem || addr < 0x1000 || !str)
         return false;
     *str = '\0';
 
-    MemoryProvider* mem = gMemory.load();
     constexpr size_t kProbeBytes = 64;
     uint8_t probe[kProbeBytes];
     const size_t probeLen = readAvailableMemory(mem, addr, probe, sizeof(probe));
     if(probeLen < 2)
         return false;
 
-    if(probeLen >= sizeof(duint))
+    const size_t ptrSize = mem->is64Bit() ? sizeof(uint64_t) : sizeof(uint32_t);
+    if(probeLen >= ptrSize)
     {
         duint target = 0;
-        std::memcpy(&target, probe, sizeof(target));
-        if(target != 0 && mem->isValidPtr(target))
+        std::memcpy(&target, probe, ptrSize);
+        if(target >= 0x1000 && mem->isValidPtr(target))
         {
-            // On 32-bit addresses, a UTF-16LE string can rarely alias a mapped pointer.
+            // Short UTF-16LE strings (e.g. u"A@" = 0x00400041) can alias a valid 32-bit or
+            // non-PIE 64-bit mapped address, whereas 64-bit PIE pointers (0x000055555555xxxx)
+            // fail parseUtf16LeString's Latin-1 majority rule.
             std::string body;
-            bool directUtf16 = false;
-            if constexpr(sizeof(duint) == 4)
-            {
-                bool hitNul = false;
-                directUtf16 = parseUtf16LeString(probe, probeLen, probeLen == sizeof(probe), hitNul, body, MAX_STRING_SIZE - 5);
-            }
+            bool hitNul = false;
+            const bool directUtf16 = parseUtf16LeString(probe, probeLen, probeLen == sizeof(probe), hitNul, body, MAX_STRING_SIZE - 5);
             if(!directUtf16)
             {
                 uint8_t targetProbe[kProbeBytes];
                 const size_t targetProbeLen = readAvailableMemory(mem, target, targetProbe, sizeof(targetProbe));
                 if(targetProbeLen < 2)
                     return false;
-                if(targetProbeLen >= sizeof(duint))
+                if(targetProbeLen >= ptrSize)
                 {
                     duint target2 = 0;
-                    std::memcpy(&target2, targetProbe, sizeof(target2));
-                    if(target2 != 0 && mem->isValidPtr(target2))
-                        return false;
+                    std::memcpy(&target2, targetProbe, ptrSize);
+                    if(target2 >= 0x1000 && mem->isValidPtr(target2))
+                    {
+                        bool targetHitNul = false;
+                        if(!parseUtf16LeString(targetProbe, targetProbeLen, targetProbeLen == sizeof(targetProbe), targetHitNul, body, MAX_STRING_SIZE - 6))
+                            return false;
+                    }
                 }
                 const BridgeStringKind kind = detectDirectStringFromProbe(
                                                   mem, target, targetProbe, targetProbeLen, sizeof(targetProbe),
@@ -892,6 +915,11 @@ bool DbgGetStringAt(duint addr, char* str)
     if(kind == BridgeStringKind::None)
         return false;
     return formatDetectedString(str, MAX_STRING_SIZE, false, kind, body);
+}
+
+bool DbgGetStringAt(duint addr, char* str)
+{
+    return DbgGetStringAt(gMemory.load(), addr, str);
 }
 
 static void trimRange(const char* & begin, const char* & end)
@@ -1215,6 +1243,8 @@ void GuiAddLogMessage(const char* msg)
 void GuiUpdateAllViews()
 {
     Bridge::getBridge()->repaintTableView();
+    Bridge::getBridge()->updateDisassembly();
+    Bridge::getBridge()->updateDump();
 }
 
 void GuiUpdatePatches()

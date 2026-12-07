@@ -18,6 +18,7 @@ struct SettingsProvider
 };
 
 void BridgeSetSettingsProvider(SettingsProvider* provider);
+void BridgeSetOnlyCipAutoComments(bool enabled);
 
 bool BridgeSettingGet(const char* section, const char* key, char* value);
 bool BridgeSettingSet(const char* section, const char* key, const char* value);
@@ -136,6 +137,8 @@ struct MemoryProvider
     virtual bool getRange(duint addr, duint & base, duint & size) = 0;
     virtual bool isCodePtr(duint addr) = 0;
     virtual bool isValidPtr(duint addr) = 0;
+    [[nodiscard]] virtual bool isPaused() const { return true; }
+    [[nodiscard]] virtual bool is64Bit() const { return true; }
     virtual bool write(duint /*addr*/, const void* /*src*/, duint /*size*/) { return false; }
     virtual bool readRegister(const char* /*name*/, duint & /*value*/) { return false; }
     virtual bool writeRegister(const char* /*name*/, duint /*value*/) { return false; }
@@ -164,6 +167,7 @@ bool DbgSetAddressColorRange(duint start, duint end, unsigned int color);
 bool DbgGetBookmarkAt(duint addr);
 BPXTYPE DbgGetBpxTypeAt(duint addr);
 bool DbgMemIsValidReadPtr(duint addr);
+bool DbgGetStringAt(MemoryProvider* mem, duint addr, char* str);
 bool DbgGetStringAt(duint addr, char* str);
 duint DbgEval(const char* expr, bool* success = nullptr);
 duint DbgValFromString(const char* expr);

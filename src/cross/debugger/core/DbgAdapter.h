@@ -43,6 +43,7 @@ struct DbgMemoryPage
     QString section;
     QString sections;
     QString info;
+    bool executableCode = false;
 };
 
 Q_DECLARE_METATYPE(QVector<DbgMemoryPage>)
@@ -98,15 +99,19 @@ public:
     bool stop();
 
     [[nodiscard]] bool isActive() const;
-    [[nodiscard]] bool isPaused() const;
+    [[nodiscard]] bool isPaused() const override;
+    [[nodiscard]] uint64_t sessionGeneration() const { return mSessionGeneration.load(std::memory_order_acquire); }
     [[nodiscard]] std::vector<ElfBugModuleInfo> moduleList() const;
     [[nodiscard]] std::vector<ElfBugModuleSymbol> moduleSymbols(duint modBase) const;
-    [[nodiscard]] QVector<DbgMemoryPage> memoryPages(bool sectionView) const;
+    [[nodiscard]] QVector<DbgMemoryPage> memoryPages(bool sectionView);
     [[nodiscard]] int lastSignal() const { return mLastSignal.load(std::memory_order_relaxed); }
 
     bool setBreakpoint(duint addr);
     bool toggleBreakpoint(duint addr);
     bool deleteBreakpoint(duint addr);
+    size_t setBreakpoints(const std::vector<duint> & addrs);
+    size_t deleteBreakpoints(const std::vector<duint> & addrs);
+    size_t toggleBreakpoints(const std::vector<duint> & addrs);
     bool setBreakpointEnabled(duint addr, bool enabled);
     bool resetBreakpointHitCount(duint addr);
     // Empty name clears the label.
@@ -137,6 +142,8 @@ signals:
     void processDetached();
     // Raised alongside processExited and processDetached; MainWindow resets the debuggee views on it.
     void sessionEnded();
+    // Raised when the debuggee replaces its address space via execve.
+    void imageReplaced();
     void registersUpdated(const REGDUMP & regs);
     void logMessage(const QString & msg);
     void errorMessage(const QString & error);

@@ -440,10 +440,55 @@ namespace ElfBug
             return added;
         }
 
+        struct GotTarget
+        {
+            std::string name;
+            bool isJumpSlot = false;
+        };
+
+        static bool isPltPaddingByte(const uint8_t b)
+        {
+            return b == 0x90 || b == 0xCC || b == 0x00;
+        }
+
+        // True when the bytes between a stub's jmp and the next 8-byte boundary are standard NOP/INT3/zero padding.
+        static bool hasValidPltTrailingPadding(const std::vector<uint8_t> & buf, const size_t afterJmp, const uint64_t afterJmpVa)
+        {
+            const auto padLen = static_cast<size_t>((8u - (afterJmpVa & 7u)) & 7u);
+            if(padLen == 0)
+                return true;
+            if(afterJmp + padLen > buf.size())
+                return false;
+            size_t p = 0;
+            while(p < padLen)
+            {
+                const uint8_t b = buf[afterJmp + p];
+                if(isPltPaddingByte(b))
+                {
+                    ++p;
+                    continue;
+                }
+                if(b == 0x66 && p + 1 < padLen && buf[afterJmp + p + 1] == 0x90)
+                {
+                    p += 2;
+                    continue;
+                }
+                if(b == 0x0F && p + 2 < padLen && buf[afterJmp + p + 1] == 0x1F)
+                {
+                    // Multi-byte NOP (0F 1F /0): consume remaining padding bytes in this 8-byte slot.
+                    return true;
+                }
+                if(b == 0x66 && p + 3 < padLen && buf[afterJmp + p + 1] == 0x0F && buf[afterJmp + p + 2] == 0x1F)
+                    return true;
+                return false;
+            }
+            return true;
+        }
+
         // Expects table.finalize() to have run over defined symbols so R_X86_64_IRELATIVE can resolve resolvers.
         void ingestRelas(const std::vector<Elf64_Rela> & relas,
                          const RawSymtab* linkedSymtab,
-                         std::unordered_map<uint64_t, std::string>* gotMap)
+                         std::unordered_map<uint64_t, GotTarget>* gotMap)
         {
             for(const auto & rela : relas)
             {
@@ -472,7 +517,11 @@ namespace ElfBug
                     continue;
 
                 if(gotMap)
-                    gotMap->try_emplace(rela.r_offset, std::string(symName));
+                {
+                    auto [it, inserted] = gotMap->try_emplace(rela.r_offset, GotTarget{std::string(symName), rType == R_X86_64_JUMP_SLOT});
+                    if(!inserted && rType == R_X86_64_JUMP_SLOT)
+                        it->second.isJumpSlot = true;
+                }
                 add(rela.r_offset, sizeof(uint64_t), symName, ElfSymbolKind::Import, STB_GLOBAL, false, false);
             }
         }
@@ -666,7 +715,7 @@ namespace ElfBug
             table.finalize();
 
         // Collect GOT slots from allocated SHT_RELA sections (.rela.plt, .rela.dyn, .rela.iplt).
-        std::unordered_map<uint64_t, std::string> gotMap;
+        std::unordered_map<uint64_t, Builder::GotTarget> gotMap;
         for(const auto & shdr : shdrs)
         {
             if(shdr.sh_type != SHT_RELA || !(shdr.sh_flags & SHF_ALLOC) ||
@@ -764,7 +813,7 @@ namespace ElfBug
                                 }
                             }
 
-                            builder.add(stubAddr, stubEnd - stubAddr, gotIt->second, ElfSymbolKind::PltStub, STB_GLOBAL, false, false);
+                            builder.add(stubAddr, stubEnd - stubAddr, gotIt->second.name, ElfSymbolKind::PltStub, STB_GLOBAL, false, false);
                         }
                     }
 
@@ -1066,10 +1115,104 @@ namespace ElfBug
         ElfSymbolTable table;
         Builder builder{table};
         builder.ingestRawSymtab(raw, nullptr, false);
+        std::unordered_map<uint64_t, Builder::GotTarget> gotMap;
         if(!dynamicRelas.empty())
         {
             table.finalize();
-            builder.ingestRelas(dynamicRelas, &raw, nullptr);
+            builder.ingestRelas(dynamicRelas, &raw, &gotMap);
+        }
+
+        // Synthesize PLT stubs for section-header-stripped and tracee-memory-only images by
+        // scanning executable PT_LOAD segments for [endbr64;] [bnd|notrack] jmp [rip+got].
+        if(!gotMap.empty())
+        {
+            constexpr uint64_t kChunkBytes = 256 * 1024;
+            constexpr uint64_t kOverlapBytes = 32;
+            std::vector<uint8_t> chunk;
+            for(const auto & seg : segments)
+            {
+                if(!(seg.flags & PF_X))
+                    continue;
+                const uint64_t segLen = std::min<uint64_t>(inMemory ? seg.memsz : seg.filesz, kMaxPltBytes);
+                if(segLen < 6 || seg.vaddr > std::numeric_limits<uint64_t>::max() - segLen)
+                    continue;
+                const uint64_t readBase = inMemory ? (bias + seg.vaddr) : seg.offset;
+                uint64_t prevStubEnd = 0;
+
+                for(uint64_t segOff = 0; segOff < segLen; segOff += kChunkBytes)
+                {
+                    const uint64_t prefix = segOff > 0 ? std::min<uint64_t>(segOff, kOverlapBytes) : 0;
+                    const uint64_t winStart = segOff - prefix;
+                    const uint64_t winEnd = std::min<uint64_t>(segLen, segOff + kChunkBytes + kOverlapBytes);
+                    const auto winLen = static_cast<size_t>(winEnd - winStart);
+                    chunk.resize(winLen);
+                    if(!read(readBase + winStart, chunk.data(), winLen))
+                        continue;
+
+                    const auto scanBegin = static_cast<size_t>(prefix);
+                    const auto scanEnd = static_cast<size_t>(std::min<uint64_t>(segOff + kChunkBytes, segLen) - winStart);
+                    for(size_t pos = scanBegin; pos + 6 <= winLen && pos < scanEnd; ++pos)
+                    {
+                        if(chunk[pos] != 0xFF || chunk[pos + 1] != 0x25)
+                            continue;
+                        int32_t disp = 0;
+                        std::memcpy(&disp, chunk.data() + pos + 2, sizeof(disp));
+                        const uint64_t jmpPc = seg.vaddr + winStart + pos;
+                        const uint64_t target = jmpPc + 6 + static_cast<uint64_t>(static_cast<int64_t>(disp));
+                        const auto gotIt = gotMap.find(target);
+                        if(gotIt == gotMap.end())
+                            continue;
+
+                        size_t jmpStart = pos;
+                        if(jmpStart > 0 && (chunk[jmpStart - 1] == 0xF2 || chunk[jmpStart - 1] == 0x3E))
+                            --jmpStart;
+
+                        size_t stubStart = jmpStart;
+                        bool hasEndbr = false;
+                        if(stubStart >= 4 &&
+                                chunk[stubStart - 4] == 0xF3 && chunk[stubStart - 3] == 0x0F &&
+                                chunk[stubStart - 2] == 0x1E && chunk[stubStart - 1] == 0xFA)
+                        {
+                            stubStart -= 4;
+                            hasEndbr = true;
+                        }
+
+                        const uint64_t stubAddr = seg.vaddr + winStart + stubStart;
+                        if((stubAddr & 7u) != 0)
+                            continue;
+
+                        // Never split a defined non-synthetic function body.
+                        if(const auto existing = table.FindByAddress(stubAddr, false, {}, {});
+                                existing && existing->offset > 0 && !IsSyntheticSymbolKind(existing->symbol->kind))
+                            continue;
+
+                        const bool isClassicPlt = !hasEndbr && pos + 16 <= winLen &&
+                                                  chunk[pos + 6] == 0x68 && chunk[pos + 11] == 0xE9;
+                        if(!gotIt->second.isJumpSlot && !isClassicPlt)
+                        {
+                            // For GLOB_DAT / IRELATIVE (.plt.got / .iplt), reject -fno-plt tail-call
+                            // jumps inside normal function bodies by requiring stub boundary padding.
+                            const bool validLeading = (stubAddr == prevStubEnd) ||
+                                                      (winStart + stubStart == 0) ||
+                                                      (stubStart > 0 && Builder::isPltPaddingByte(chunk[stubStart - 1]));
+                            if(!validLeading || !Builder::hasValidPltTrailingPadding(chunk, pos + 6, jmpPc + 6))
+                                continue;
+                        }
+
+                        uint64_t stubEnd = isClassicPlt ? (jmpPc + 16) : (jmpPc + 6);
+                        if(!isClassicPlt)
+                        {
+                            const uint64_t align = hasEndbr ? 16u : 8u;
+                            const uint64_t alignedEnd = (stubEnd + align - 1) & ~(align - 1);
+                            if(Builder::hasValidPltTrailingPadding(chunk, pos + 6, jmpPc + 6))
+                                stubEnd = alignedEnd;
+                        }
+
+                        builder.add(stubAddr, stubEnd - stubAddr, gotIt->second.name, ElfSymbolKind::PltStub, STB_GLOBAL, false, false);
+                        prevStubEnd = stubEnd;
+                    }
+                }
+            }
         }
         table.finalize();
         return table;

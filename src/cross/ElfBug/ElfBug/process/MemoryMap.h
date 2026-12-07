@@ -89,6 +89,7 @@ namespace ElfBug
         std::string section;
         std::string sections;
         std::string info;
+        bool executableCode = false;
     };
 
     struct ResolvedSymbol
@@ -134,7 +135,8 @@ namespace ElfBug
         [[nodiscard]] bool HasPendingImages(bool userOnly = false) const;
         [[nodiscard]] std::vector<ImageRequest> PendingImages(bool userOnly = false) const;
         // Returns true if at least one module gained a resolved ElfImage.
-        bool AttachImages(const std::vector<ResolvedImage> & images);
+        bool AttachImages(const std::vector<ResolvedImage> & images, bool cacheFailures = true);
+        void InheritResolvedImages(const MemoryMap & other);
 
         [[nodiscard]] const MemoryRegion* FindRegion(uint64_t address) const;
         [[nodiscard]] const MemoryModule* FindModule(uint64_t address) const;

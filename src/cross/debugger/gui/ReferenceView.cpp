@@ -4,11 +4,14 @@
 #include <Gui/DisassemblyPopup.h>
 #include <MiscUtil.h>
 #include <QAction>
-#include <QCheckBox>
+#include <QApplication>
+#include <QCoreApplication>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -16,8 +19,10 @@
 #include <QTimer>
 #include <StringUtil.h>
 #include <algorithm>
+#include <functional>
 #include <numeric>
 #include <unordered_set>
+#include <utility>
 
 namespace
 {
@@ -42,6 +47,8 @@ namespace
     constexpr size_t kMaxRowsPerDrainTick = 32768;
     constexpr qint64 kDrainBudgetMs = 8;
     constexpr qint64 kFilterRefreshThrottleMs = 400;
+    constexpr size_t kBulkBreakpointConfirmThreshold = 256;
+    constexpr unsigned long kRetireWaitMs = 5000;
 
     void stopViewTimers(SearchListView* view)
     {
@@ -56,6 +63,26 @@ public:
     explicit Table(const ReferenceSearchKind kind)
         : mKind(kind)
     {
+    }
+
+    void setOnReloaded(std::function<void()> callback)
+    {
+        mOnReloaded = std::move(callback);
+    }
+
+    void setStreaming(const bool streaming)
+    {
+        mStreaming = streaming;
+    }
+
+    void reloadData() override
+    {
+        if(mStreaming)
+            AbstractTableView::reloadData(); // NOLINT(bugprone-parent-virtual-call)
+        else
+            StdTable::reloadData();
+        if(mOnReloaded)
+            mOnReloaded();
     }
 
     void appendMatches(std::vector<ReferenceMatch> & chunk)
@@ -93,16 +120,19 @@ public:
 
     void commitAppendedRows()
     {
-        // Intentionally bypass StdTable::setRowCount (accessibility storm) and
-        // AbstractStdTable::reloadData (full re-sort) while streaming chunks.
+        // Bypass StdTable::setRowCount (mData resize loop) and AbstractStdTable::reloadData
+        // (full re-sort) while streaming chunks.
         AbstractTableView::setRowCount(static_cast<duint>(mData.size())); // NOLINT(bugprone-parent-virtual-call)
         AbstractTableView::reloadData(); // NOLINT(bugprone-parent-virtual-call)
     }
 
     void finishAppending()
     {
+        mStreaming = false;
         accessibilityTableModelChanged();
         StdTable::reloadData();
+        if(mOnReloaded)
+            mOnReloaded();
     }
 
     using RowList = std::vector<std::vector<CellData>>;
@@ -167,6 +197,8 @@ public:
 protected:
     duint getAddressForPosition(const int x, const int y) override
     {
+        if(y <= getHeaderHeight())
+            return 0;
         const duint col = getColumnIndexFromX(x);
         const duint row = getTableOffset() + getIndexOffsetFromY(transY(y));
         if(row >= getRowCount())
@@ -184,6 +216,8 @@ protected:
 
 private:
     ReferenceSearchKind mKind;
+    bool mStreaming = false;
+    std::function<void()> mOnReloaded;
 };
 
 class ReferenceView::SearchList final : public StdTableSearchList
@@ -272,6 +306,7 @@ ReferenceView::ReferenceView(Architecture* architecture, DbgAdapter* adapter,
     , mAdapter(adapter)
     , mKind(kind)
     , mMainTable(dynamic_cast<Table*>(stdList()))
+    , mSearchTable(dynamic_cast<Table*>(stdSearchList()))
 {
     enableMultiSelection(true);
     setAddressColumn(0, false);
@@ -309,25 +344,27 @@ ReferenceView::ReferenceView(Architecture* architecture, DbgAdapter* adapter,
 
     setupActions();
 
+    auto onReloaded = [this] { updateCountLabel(); };
+    mMainTable->setOnReloaded(onReloaded);
+    mSearchTable->setOnReloaded(onReloaded);
+
     connect(this, &SearchListView::listContextMenuSignal, this, &ReferenceView::onContextMenu);
     connect(this, &SearchListView::enterPressedSignal, this, &ReferenceView::onFollowDisasm);
     connect(this, &SearchListView::emptySearchResult, this, &ReferenceView::updateCountLabel);
-    for(auto* timer : findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly))
-        connect(timer, &QTimer::timeout, this, &ReferenceView::updateCountLabel);
-    if(auto* searchBox = findChild<QLineEdit*>())
-        connect(searchBox, &QLineEdit::textChanged, this, [this](const QString & text)
+    connect(mMainTable, &AbstractStdTable::sortChangedSignal, this, [this]
     {
-        if(text.isEmpty())
-            updateCountLabel();
+        dismissPopups();
+        if(mMainTable->getRowCount() > 0)
+            mMainTable->scrollSelect(mMainTable->getInitialSelection());
     });
-    for(auto* check : findChildren<QCheckBox*>())
+    connect(mSearchTable, &AbstractStdTable::sortChangedSignal, this, [this]
     {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
-        connect(check, &QCheckBox::checkStateChanged, this, [this]() { updateCountLabel(); });
-#else
-        connect(check, &QCheckBox::stateChanged, this, [this]() { updateCountLabel(); });
-#endif
-    }
+        dismissPopups();
+        if(mSearchTable->getRowCount() > 0)
+            mSearchTable->scrollSelect(mSearchTable->getInitialSelection());
+    });
+    if(auto* searchBox = findChild<QLineEdit*>())
+        connect(searchBox, &QLineEdit::textEdited, this, [this] { dismissPopups(); });
 
     mDrainTimer = new QTimer(this);
     mDrainTimer->setInterval(kDrainIntervalMs);
@@ -351,6 +388,9 @@ ReferenceView::~ReferenceView()
         delete mWorker;
         mWorker = nullptr;
     }
+    // Wait for any SearchListView FlickerThread child before QObject destroys widgets/threads.
+    for(auto* thread : findChildren<QThread*>())
+        thread->wait();
 }
 
 void ReferenceView::setupColumns()
@@ -425,6 +465,7 @@ void ReferenceView::startSearch(const ReferenceSearchScope scope, const duint an
 {
     cancelScan();
     mDrainTimer->stop();
+    stopViewTimers(this);
     if(mWorker)
     {
         mWorker->wait();
@@ -433,15 +474,22 @@ void ReferenceView::startSearch(const ReferenceSearchScope scope, const duint an
     }
 
     dismissPopups();
-    stdList()->setRowCount(0);
-    stdSearchList()->setRowCount(0);
-    stdList()->reloadData();
-    stdSearchList()->reloadData();
+    clearFilter();
+    mMainTable->setStreaming(false);
+    mMainTable->setRowCount(0);
+    mMainTable->setSingleSelection(0);
+    mMainTable->setTableOffset(0);
+    mMainTable->reloadData();
+    mSearchTable->setRowCount(0);
+    mSearchTable->setSingleSelection(0);
+    mSearchTable->setTableOffset(0);
+    mSearchTable->reloadData();
     updateCountLabel();
 
     mCancelled = std::make_shared<std::atomic<bool>>(false);
     mPending = std::make_shared<PendingState>();
     mScanning = true;
+    mMainTable->setStreaming(true);
     mFilterDirty = false;
     mLastFilterRefresh.start();
 
@@ -455,20 +503,31 @@ void ReferenceView::startSearch(const ReferenceSearchScope scope, const duint an
     auto pending = mPending;
     DbgAdapter* adapter = mAdapter;
     const ReferenceSearchKind kind = mKind;
+    const uint64_t expectedGeneration = adapter ? adapter->sessionGeneration() : 0;
 
-    mWorker = QThread::create([adapter, kind, scope, anchorAddress, anchorSize, cancelled, pending]()
+    mWorker = QThread::create([adapter, kind, scope, anchorAddress, anchorSize, expectedGeneration, cancelled, pending]()
     {
         QElapsedTimer timer;
         timer.start();
 
         const std::vector<ReferenceScanRange> ranges = collectReferenceScanRanges(
-                adapter, kind, scope, anchorAddress, anchorSize);
+                adapter, kind, scope, anchorAddress, anchorSize, *cancelled, expectedGeneration);
 
         if(cancelled->load(std::memory_order_relaxed))
         {
             std::lock_guard lock(pending->mutex);
             pending->preparing = false;
-            pending->cancelled = true;
+            pending->status = ReferenceScanStatus::Cancelled;
+            pending->finished = true;
+            pending->elapsedMs = timer.elapsed();
+            return;
+        }
+
+        if(!adapter || !adapter->isActive() || adapter->sessionGeneration() != expectedGeneration)
+        {
+            std::lock_guard lock(pending->mutex);
+            pending->preparing = false;
+            pending->status = ReferenceScanStatus::Aborted;
             pending->finished = true;
             pending->elapsedMs = timer.elapsed();
             return;
@@ -479,6 +538,7 @@ void ReferenceView::startSearch(const ReferenceSearchScope scope, const duint an
             std::lock_guard lock(pending->mutex);
             pending->preparing = false;
             pending->noRanges = true;
+            pending->status = ReferenceScanStatus::Completed;
             pending->finished = true;
             pending->elapsedMs = timer.elapsed();
             return;
@@ -489,8 +549,9 @@ void ReferenceView::startSearch(const ReferenceSearchScope scope, const duint an
             pending->preparing = false;
         }
 
-        scanReferences(adapter, kind, ranges, *cancelled,
-                       [pending, cancelled](const int percent, const QString & taskName, std::vector<ReferenceMatch> && batch)
+        const ReferenceScanStatus status = scanReferences(
+                                               adapter, kind, ranges, *cancelled, expectedGeneration,
+                                               [pending, cancelled](const int percent, const QString & taskName, std::vector<ReferenceMatch> && batch)
         {
             if(cancelled->load(std::memory_order_relaxed))
                 return;
@@ -503,7 +564,7 @@ void ReferenceView::startSearch(const ReferenceSearchScope scope, const duint an
         });
 
         std::lock_guard lock(pending->mutex);
-        pending->cancelled = cancelled->load(std::memory_order_relaxed);
+        pending->status = status;
         pending->finished = true;
         pending->elapsedMs = timer.elapsed();
     });
@@ -520,6 +581,18 @@ void ReferenceView::cancelScan()
         mCancelButton->setEnabled(false);
         mCancelButton->setText(tr("Cancelling..."));
     }
+}
+
+QThread* ReferenceView::takeWorker()
+{
+    cancelScan();
+    if(mDrainTimer)
+        mDrainTimer->stop();
+    stopViewTimers(this);
+    mScanning = false;
+    mMainTable->setStreaming(false);
+    mPending.reset();
+    return std::exchange(mWorker, nullptr);
 }
 
 void ReferenceView::focusSearchBox()
@@ -553,7 +626,7 @@ void ReferenceView::drainPending()
     int percent = 0;
     bool preparing = false;
     bool finished = false;
-    bool cancelled = false;
+    ReferenceScanStatus status = ReferenceScanStatus::Completed;
     bool noRanges = false;
     qint64 elapsedMs = 0;
     bool queueEmpty = true;
@@ -571,11 +644,13 @@ void ReferenceView::drainPending()
             percent = mPending->percent;
             taskName = mPending->taskName;
             finished = mPending->finished;
-            cancelled = mPending->cancelled || (mCancelled && mCancelled->load(std::memory_order_relaxed));
+            status = mPending->status;
+            if(status == ReferenceScanStatus::Completed && mCancelled && mCancelled->load(std::memory_order_relaxed))
+                status = ReferenceScanStatus::Cancelled;
             noRanges = mPending->noRanges;
             elapsedMs = mPending->elapsedMs;
 
-            if(cancelled)
+            if(status != ReferenceScanStatus::Completed)
             {
                 mPending->queue.clear();
             }
@@ -598,7 +673,8 @@ void ReferenceView::drainPending()
         mMainTable->appendMatches(chunk);
         drained += chunk.size();
     }
-    while(!queueEmpty && !cancelled && drained < kMaxRowsPerDrainTick && budget.elapsed() < kDrainBudgetMs);
+    while(!queueEmpty && status == ReferenceScanStatus::Completed &&
+            drained < kMaxRowsPerDrainTick && budget.elapsed() < kDrainBudgetMs);
 
     if(drained > 0)
     {
@@ -615,7 +691,8 @@ void ReferenceView::drainPending()
     {
         auto* searchBox = findChild<QLineEdit*>();
         const bool filtering = mCurList == stdSearchList() || (searchBox && !searchBox->text().isEmpty());
-        if(filtering && mLastFilterRefresh.elapsed() >= kFilterRefreshThrottleMs)
+        const bool popupOpen = QApplication::activePopupWidget() != nullptr;
+        if(filtering && !popupOpen && mLastFilterRefresh.elapsed() >= kFilterRefreshThrottleMs)
         {
             refreshSearchList();
             mLastFilterRefresh.restart();
@@ -643,30 +720,50 @@ void ReferenceView::drainPending()
     }
     updateCountLabel();
 
-    if(finished && (queueEmpty || cancelled))
+    if(finished && (queueEmpty || status != ReferenceScanStatus::Completed))
     {
         mDrainTimer->stop();
-        finishScan(cancelled, noRanges, elapsedMs);
+        finishScan(status, noRanges, elapsedMs);
     }
 }
 
-void ReferenceView::finishScan(const bool cancelled, const bool noRanges, const qint64 elapsedMs)
+void ReferenceView::joinCompletedWorker()
+{
+    if(mWorker)
+    {
+        mWorker->wait();
+        delete mWorker;
+        mWorker = nullptr;
+    }
+    mPending.reset();
+    mCancelled.reset();
+}
+
+void ReferenceView::finishScan(const ReferenceScanStatus status, const bool noRanges, const qint64 elapsedMs)
 {
     mScanning = false;
     mCancelButton->setVisible(false);
+    joinCompletedWorker();
 
+    dismissPopups();
     mMainTable->finishAppending();
 
     auto* searchBox = findChild<QLineEdit*>();
-    if(mFilterDirty && (mCurList == stdSearchList() || (searchBox && !searchBox->text().isEmpty())))
+    if(mCurList == stdSearchList() || (searchBox && !searchBox->text().isEmpty()))
     {
         refreshSearchList();
         mFilterDirty = false;
     }
 
+    const bool cancelled = (status == ReferenceScanStatus::Cancelled);
+    const bool aborted = (status == ReferenceScanStatus::Aborted);
     if(cancelled)
     {
         mProgress->setFormat(tr("Cancelled (%1%)").arg(mProgress->value()));
+    }
+    else if(aborted)
+    {
+        mProgress->setFormat(tr("Aborted (%1%)").arg(mProgress->value()));
     }
     else if(noRanges)
     {
@@ -687,16 +784,18 @@ void ReferenceView::finishScan(const bool cancelled, const bool noRanges, const 
                          : tr("intermodular call(s)");
     if(cancelled)
         emit logMessage(tr("[x64dbg] Search cancelled (%1 %2 found in %3 ms)").arg(count).arg(noun).arg(elapsedMs));
+    else if(aborted)
+        emit logMessage(tr("[x64dbg] Search aborted (%1 %2 found before session changed)").arg(count).arg(noun));
     else if(noRanges)
         emit logMessage(tr("[x64dbg] No executable code range found to search"));
     else
         emit logMessage(tr("[x64dbg] Found %1 %2 in %3 ms").arg(count).arg(noun).arg(elapsedMs));
-    emit scanFinished(count, cancelled);
+    emit scanFinished(count, cancelled || aborted);
 }
 
 void ReferenceView::updateCountLabel()
 {
-    const duint total = stdList()->getRowCount();
+    const duint total = mMainTable->getRowCount();
     if(mCurList == stdSearchList())
         mCountLabel->setText(QStringLiteral("%1 / %2").arg(stdSearchList()->getRowCount()).arg(total));
     else
@@ -711,8 +810,10 @@ void ReferenceView::refreshViewport()
 
 void ReferenceView::dismissPopups()
 {
-    for(auto* popup : findChildren<DisassemblyPopup*>())
-        popup->hide();
+    // Send QEvent::Leave so DisassemblyPopup stops its hover timer as well as hiding.
+    QEvent leave(QEvent::Leave);
+    QCoreApplication::sendEvent(stdList(), &leave);
+    QCoreApplication::sendEvent(stdSearchList(), &leave);
 }
 
 std::vector<duint> ReferenceView::selectedRows() const
@@ -760,7 +861,19 @@ void ReferenceView::onContextMenu(QMenu* menu)
     {
         const duint dest = mCurList->getCellUserdata(row, ColCallDest);
         if(dest != 0)
+        {
+            if(mAdapter->isCodePtr(dest))
+            {
+                mFollowDestAction->setIcon(DIcon("processor64"));
+                mFollowDestAction->setText(tr("Follow &Destination in Disassembler"));
+            }
+            else
+            {
+                mFollowDestAction->setIcon(DIcon("dump"));
+                mFollowDestAction->setText(tr("Follow &Destination in Dump"));
+            }
             menu->addAction(mFollowDestAction);
+        }
     }
     menu->addAction(mFollowAddrDumpAction);
     menu->addSeparator();
@@ -777,7 +890,7 @@ void ReferenceView::onFollowDisasm()
 {
     duint row = 0;
     const duint addr = primaryRowAddress(row);
-    if(addr != 0 && mAdapter && mAdapter->isActive())
+    if(addr != 0 && mAdapter && mAdapter->isActive() && mAdapter->isValidPtr(addr))
         emit followDisasmRequested(addr);
 }
 
@@ -790,10 +903,11 @@ void ReferenceView::onFollowDisasmAndDump()
     if(mKind == ReferenceSearchKind::StringReferences)
     {
         const duint strAddr = mCurList->getCellUserdata(row, ColStrTargetAddress);
-        if(strAddr != 0)
+        if(strAddr != 0 && mAdapter->isValidPtr(strAddr))
             emit followDumpRequested(strAddr);
     }
-    emit followDisasmRequested(addr);
+    if(mAdapter->isValidPtr(addr))
+        emit followDisasmRequested(addr);
 }
 
 void ReferenceView::onFollowTargetInDump()
@@ -804,7 +918,7 @@ void ReferenceView::onFollowTargetInDump()
     if(mKind != ReferenceSearchKind::StringReferences)
         return;
     const duint strAddr = mCurList->getCellUserdata(row, ColStrTargetAddress);
-    if(strAddr != 0)
+    if(strAddr != 0 && mAdapter->isValidPtr(strAddr))
         emit followDumpRequested(strAddr);
 }
 
@@ -816,7 +930,7 @@ void ReferenceView::onFollowDestination()
     if(mKind != ReferenceSearchKind::IntermodularCalls)
         return;
     const duint dest = mCurList->getCellUserdata(row, ColCallDest);
-    if(dest == 0)
+    if(dest == 0 || !mAdapter->isValidPtr(dest))
         return;
     if(mAdapter->isCodePtr(dest))
         emit followDisasmRequested(dest);
@@ -828,7 +942,7 @@ void ReferenceView::onFollowAddressInDump()
 {
     duint row = 0;
     const duint addr = primaryRowAddress(row);
-    if(addr != 0 && mAdapter && mAdapter->isActive())
+    if(addr != 0 && mAdapter && mAdapter->isActive() && mAdapter->isValidPtr(addr))
         emit followDumpRequested(addr);
 }
 
@@ -836,13 +950,29 @@ void ReferenceView::onToggleBreakpoint()
 {
     if(!mAdapter || !mAdapter->isActive())
         return;
+    const auto rows = selectedRows();
     std::unordered_set<duint> seen;
-    for(const duint row : selectedRows())
+    seen.reserve(rows.size());
+    std::vector<duint> addrs;
+    addrs.reserve(rows.size());
+    for(const duint row : rows)
     {
         const duint addr = mCurList->getCellUserdata(row, ColStrAddress);
         if(addr != 0 && seen.insert(addr).second)
-            mAdapter->toggleBreakpoint(addr);
+            addrs.push_back(addr);
     }
+    if(addrs.size() > kBulkBreakpointConfirmThreshold)
+    {
+        const auto reply = QMessageBox::question(
+                               this, tr("Toggle Breakpoints"),
+                               tr("Toggle breakpoints on %1 unique addresses?").arg(addrs.size()),
+                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if(reply != QMessageBox::Yes)
+            return;
+    }
+    if(!mAdapter || !mAdapter->isActive())
+        return;
+    mAdapter->toggleBreakpoints(addrs);
     refreshViewport();
 }
 
@@ -850,14 +980,29 @@ void ReferenceView::onSetBreakpointAll()
 {
     if(!mAdapter || !mAdapter->isActive())
         return;
-    std::unordered_set<duint> seen;
     const duint rows = mCurList->getRowCount();
+    std::unordered_set<duint> seen;
+    seen.reserve(static_cast<size_t>(rows));
+    std::vector<duint> addrs;
+    addrs.reserve(static_cast<size_t>(rows));
     for(duint r = 0; r < rows; ++r)
     {
         const duint addr = mCurList->getCellUserdata(r, ColStrAddress);
         if(addr != 0 && seen.insert(addr).second)
-            mAdapter->setBreakpoint(addr);
+            addrs.push_back(addr);
     }
+    if(addrs.size() > kBulkBreakpointConfirmThreshold)
+    {
+        const auto reply = QMessageBox::question(
+                               this, tr("Set Breakpoints"),
+                               tr("Set breakpoints on %1 unique addresses?").arg(addrs.size()),
+                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if(reply != QMessageBox::Yes)
+            return;
+    }
+    if(!mAdapter || !mAdapter->isActive())
+        return;
+    mAdapter->setBreakpoints(addrs);
     refreshViewport();
 }
 
@@ -865,14 +1010,28 @@ void ReferenceView::onRemoveBreakpointAll()
 {
     if(!mAdapter || !mAdapter->isActive())
         return;
-    std::unordered_set<duint> seen;
     const duint rows = mCurList->getRowCount();
+    std::unordered_set<duint> seen;
+    seen.reserve(static_cast<size_t>(rows));
+    std::vector<duint> addrs;
     for(duint r = 0; r < rows; ++r)
     {
         const duint addr = mCurList->getCellUserdata(r, ColStrAddress);
         if(addr != 0 && seen.insert(addr).second && mAdapter->hasBreakpoint(addr))
-            mAdapter->deleteBreakpoint(addr);
+            addrs.push_back(addr);
     }
+    if(addrs.size() > kBulkBreakpointConfirmThreshold)
+    {
+        const auto reply = QMessageBox::question(
+                               this, tr("Remove Breakpoints"),
+                               tr("Remove %1 breakpoints?").arg(addrs.size()),
+                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if(reply != QMessageBox::Yes)
+            return;
+    }
+    if(!mAdapter || !mAdapter->isActive())
+        return;
+    mAdapter->deleteBreakpoints(addrs);
     refreshViewport();
 }
 
@@ -936,6 +1095,40 @@ ReferenceManager::ReferenceManager(Architecture* architecture, DbgAdapter* adapt
 ReferenceManager::~ReferenceManager()
 {
     clearTabs();
+    const auto pending = std::exchange(mRetiringViews, {});
+    for(const QPointer<ReferenceView> & ptr : pending)
+        delete ptr.data();
+    waitForRetiringWorkers(kRetireWaitMs);
+}
+
+bool ReferenceManager::waitForRetiringWorkers(const unsigned long timeoutMs)
+{
+    QElapsedTimer timer;
+    timer.start();
+    bool allFinished = true;
+    for(auto i = mRetiringWorkers.size(); i-- > 0;)
+    {
+        QThread* worker = mRetiringWorkers[i].data();
+        if(!worker)
+        {
+            mRetiringWorkers.removeAt(i);
+            continue;
+        }
+        const qint64 elapsed = timer.elapsed();
+        const unsigned long rem = elapsed < static_cast<qint64>(timeoutMs)
+                                  ? static_cast<unsigned long>(static_cast<qint64>(timeoutMs) - elapsed)
+                                  : 0;
+        if(worker->isFinished() || worker->wait(rem))
+        {
+            delete worker;
+            mRetiringWorkers.removeAt(i);
+        }
+        else
+        {
+            allFinished = false;
+        }
+    }
+    return allFinished;
 }
 
 ReferenceView* ReferenceManager::currentReferenceView() const
@@ -963,24 +1156,69 @@ bool ReferenceManager::startSearch(const ReferenceSearchKind kind, const Referen
     return true;
 }
 
+void ReferenceManager::retireWorker(QThread* worker)
+{
+    if(!worker)
+        return;
+    if(worker->isFinished())
+    {
+        delete worker;
+        return;
+    }
+    const QPointer<QThread> ptr(worker);
+    mRetiringWorkers.push_back(ptr);
+    connect(worker, &QThread::finished, this, [this, ptr]
+    {
+        mRetiringWorkers.removeAll(ptr);
+        if(ptr)
+            ptr->deleteLater();
+    });
+    if(worker->isFinished())
+    {
+        mRetiringWorkers.removeAll(ptr);
+        delete worker;
+    }
+}
+
+void ReferenceManager::retireView(ReferenceView* view)
+{
+    if(!view)
+        return;
+    if(QWidget* popup = QApplication::activePopupWidget(); popup && (popup == view || view->isAncestorOf(popup)))
+        popup->close();
+    retireWorker(view->takeWorker());
+    view->hide();
+    view->setParent(nullptr);
+    const QPointer<ReferenceView> ptr(view);
+    mRetiringViews.push_back(ptr);
+    connect(view, &QObject::destroyed, this, [this, ptr] { mRetiringViews.removeAll(ptr); });
+    view->deleteLater();
+}
+
 void ReferenceManager::closeTab(const int index)
 {
     if(index < 0 || index >= count())
         return;
     auto* view = qobject_cast<ReferenceView*>(widget(index));
     removeTab(index);
-    delete view;
+    retireView(view);
     if(count() == 0)
         emit showCpuRequested();
 }
 
 void ReferenceManager::clearTabs()
 {
+    // Cancel every active scan first so all workers abort in parallel.
+    for(int i = 0; i < count(); ++i)
+    {
+        if(auto* view = qobject_cast<ReferenceView*>(widget(i)))
+            view->cancelScan();
+    }
     while(count() > 0)
     {
         auto* view = qobject_cast<ReferenceView*>(widget(0));
         removeTab(0);
-        delete view;
+        retireView(view);
     }
 }
 

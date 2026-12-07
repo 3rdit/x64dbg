@@ -378,6 +378,10 @@ namespace ElfBug
         for(const auto & request : requests)
         {
             std::unique_lock lock(mMutex);
+            mCv.wait(lock, [&]
+            {
+                return generation != mGeneration || mInFlight.find(request.file) == mInFlight.end();
+            });
             if(generation != mGeneration)
                 return {};
             const auto found = mImages.find(request.file);
@@ -386,10 +390,15 @@ namespace ElfBug
                 results.push_back(found->second);
                 continue;
             }
+            mInFlight.insert(request.file);
             bool mapFilesDenied = mMapFilesDenied;
             lock.unlock();
+
             ResolvedImage image = openImage(pid, request, mDebugRoot, mDebuginfodCacheDir, mapFilesDenied);
+
             lock.lock();
+            mInFlight.erase(request.file);
+            mCv.notify_all();
             if(generation != mGeneration)
                 return {};
             mMapFilesDenied |= mapFilesDenied;
@@ -402,10 +411,13 @@ namespace ElfBug
 
     void ElfImageCache::Clear()
     {
-        std::lock_guard lock(mMutex);
-        mImages.clear();
-        mMapFilesDenied = false;
-        ++mGeneration;
+        {
+            std::lock_guard lock(mMutex);
+            mImages.clear();
+            mMapFilesDenied = false;
+            ++mGeneration;
+        }
+        mCv.notify_all();
     }
 
     uint64_t ElfImageCache::Generation() const

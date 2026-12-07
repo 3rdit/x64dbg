@@ -3,6 +3,7 @@
 #include <Bridge.h>
 #include <QString>
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -23,14 +24,20 @@ enum class ReferenceSearchScope
     AllModules,
 };
 
+enum class ReferenceScanStatus
+{
+    Completed,
+    Cancelled,
+    Aborted,
+};
+
 struct ReferenceScanRange
 {
     duint base = 0;
     duint size = 0;
     duint moduleBase = 0;
-    duint moduleEnd = 0;
     QString moduleName;
-    bool hasSectionHeaders = false;
+    std::vector<std::pair<duint, duint>> moduleRanges;
     std::vector<std::pair<duint, duint>> pltRanges;
 };
 
@@ -52,13 +59,16 @@ std::vector<ReferenceScanRange> collectReferenceScanRanges(DbgAdapter* adapter,
         ReferenceSearchKind kind,
         ReferenceSearchScope scope,
         duint anchorAddress,
-        duint anchorSize = 0);
+        duint anchorSize,
+        const std::atomic<bool> & cancelled,
+        uint64_t expectedGeneration);
 
 using ReferenceBatchCallback = std::function<void(int percent, const QString & taskName,
                                std::vector<ReferenceMatch> && batch)>;
 
-void scanReferences(DbgAdapter* adapter,
-                    ReferenceSearchKind kind,
-                    const std::vector<ReferenceScanRange> & ranges,
-                    const std::atomic<bool> & cancelled,
-                    const ReferenceBatchCallback & onBatch);
+ReferenceScanStatus scanReferences(DbgAdapter* adapter,
+                                   ReferenceSearchKind kind,
+                                   const std::vector<ReferenceScanRange> & ranges,
+                                   const std::atomic<bool> & cancelled,
+                                   uint64_t expectedGeneration,
+                                   const ReferenceBatchCallback & onBatch);

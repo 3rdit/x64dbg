@@ -442,7 +442,8 @@ void MemoryMapView::onContextMenu(const QPoint & pos)
     {
         const duint regionBase = getCellUserdata(selRow, ColAddress);
         const duint regionSize = getCellUserdata(selRow, ColSize);
-        if(regionBase != 0 && regionSize != 0)
+        const auto pageIt = mPagesByBase.constFind(regionBase);
+        if(regionBase != 0 && regionSize != 0 && pageIt != mPagesByBase.constEnd() && pageIt->executableCode)
         {
             menu.addSeparator();
             QMenu* searchMenu = menu.addMenu(DIcon("search-for"), tr("&Search for"));

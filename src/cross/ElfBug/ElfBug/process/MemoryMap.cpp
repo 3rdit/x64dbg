@@ -272,6 +272,7 @@ namespace ElfBug
             page.perms = region.perms;
             page.sections = std::move(sections);
             page.info = std::move(info);
+            page.executableCode = region.Readable() && region.Executable();
             for(const auto & label : region.labels)
             {
                 if(label.address < start || label.address >= end)
@@ -348,7 +349,15 @@ namespace ElfBug
                     info = module.FileName();
                 MemoryPage page = pageFor(region, &module, start, end, std::move(info), std::move(sections));
                 if(section)
+                {
                     page.section = section->name;
+                    page.executableCode = region.Readable() && region.Executable() && (section->flags & SHF_EXECINSTR) != 0;
+                }
+                else if(module.image && !module.image->Sections().empty())
+                {
+                    // Leading ELF header gap before the first section is not executable code.
+                    page.executableCode = false;
+                }
                 pages.push_back(std::move(page));
             }
         }
@@ -615,7 +624,7 @@ namespace ElfBug
         return requests;
     }
 
-    bool MemoryMap::AttachImages(const std::vector<ResolvedImage> & images)
+    bool MemoryMap::AttachImages(const std::vector<ResolvedImage> & images, const bool cacheFailures)
     {
         bool attached = false;
         for(const auto & resolved : images)
@@ -624,9 +633,13 @@ namespace ElfBug
             {
                 if(module.imageResolved || module.file != resolved.file)
                     continue;
-                module.imageResolved = true;
                 if(!resolved.image)
+                {
+                    if(cacheFailures)
+                        module.imageResolved = true;
                     continue;
+                }
+                module.imageResolved = true;
                 // A file found by path may not be the one mapped, so it has to match the headers in memory.
                 if(resolved.exact || resolved.image->SameHeaders(*module.headers))
                 {
@@ -636,6 +649,24 @@ namespace ElfBug
             }
         }
         return attached;
+    }
+
+    void MemoryMap::InheritResolvedImages(const MemoryMap & other)
+    {
+        for(auto & module : mModules)
+        {
+            if(module.imageResolved)
+                continue;
+            for(const auto & prev : other.mModules)
+            {
+                if(prev.base == module.base && prev.file == module.file && prev.imageResolved)
+                {
+                    module.imageResolved = true;
+                    module.image = prev.image;
+                    break;
+                }
+            }
+        }
     }
 
     const MemoryRegion* MemoryMap::FindRegion(const uint64_t address) const

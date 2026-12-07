@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 
@@ -14,14 +15,32 @@ namespace
 {
     constexpr duint kScanChunkSize = 256 * 1024;
     constexpr duint kFallbackPageSize = 0x1000;
-    constexpr duint kMinStringAddress = 0x10000;
+    constexpr duint kMinValidAddress = 0x10000;
     constexpr size_t kMaxScanCacheEntries = 131072;
     constexpr size_t kBatchFlushCount = 512;
     constexpr auto kBatchFlushInterval = std::chrono::milliseconds(50);
 
     bool isPltSectionName(const QString & section)
     {
-        return section == QLatin1String(".plt") || section.startsWith(QLatin1String(".plt."));
+        return section == QLatin1String(".plt") ||
+               section.startsWith(QLatin1String(".plt.")) ||
+               section == QLatin1String(".iplt");
+    }
+
+    void coalesceRanges(std::vector<std::pair<duint, duint>> & ranges)
+    {
+        if(ranges.size() < 2)
+            return;
+        std::ranges::sort(ranges);
+        size_t out = 0;
+        for(size_t i = 1; i < ranges.size(); ++i)
+        {
+            if(ranges[i].first <= ranges[out].second)
+                ranges[out].second = std::max(ranges[out].second, ranges[i].second);
+            else
+                ranges[++out] = ranges[i];
+        }
+        ranges.resize(out + 1);
     }
 
     bool isAddressInRanges(const duint addr, const std::vector<std::pair<duint, duint>> & ranges)
@@ -30,6 +49,36 @@ namespace
         {
             return addr >= range.first && addr < range.second;
         });
+    }
+
+    std::vector<std::pair<duint, duint>> subtractRanges(const duint base, const duint size,
+            const std::vector<std::pair<duint, duint>> & exclude)
+    {
+        std::vector<std::pair<duint, duint>> result;
+        if(size == 0 || base > std::numeric_limits<duint>::max() - size)
+            return result;
+        const duint end = base + size;
+        if(exclude.empty())
+        {
+            result.emplace_back(base, end);
+            return result;
+        }
+        duint cur = base;
+        for(const auto & [exStart, exEnd] : exclude)
+        {
+            if(exEnd <= cur)
+                continue;
+            if(exStart >= end)
+                break;
+            if(exStart > cur)
+                result.emplace_back(cur, exStart);
+            cur = std::min(end, exEnd);
+            if(cur >= end)
+                break;
+        }
+        if(cur < end)
+            result.emplace_back(cur, end);
+        return result;
     }
 
     QString moduleDisplayName(DbgAdapter* adapter, const duint addr, const bool withExtension)
@@ -76,35 +125,64 @@ namespace
         return QString::fromLatin1(buf);
     }
 
-    QString formatCallDisassembly(const ZydisFormatter & formatter,
-                                  const ZydisDecodedInstruction & instr,
-                                  const ZydisDecodedOperand* ops,
-                                  const duint va,
+    QString formatCallDisassembly(const ZydisDecodedInstruction & instr,
                                   const QString & destLabel,
                                   const bool indirectMem)
     {
-        if(instr.mnemonic == ZYDIS_MNEMONIC_CALL || instr.mnemonic == ZYDIS_MNEMONIC_JMP)
-        {
-            const QLatin1String mnem(instr.mnemonic == ZYDIS_MNEMONIC_CALL ? "call" : "jmp");
-            if(indirectMem)
-                return QStringLiteral("%1 qword ptr [%2]").arg(mnem, destLabel);
-            return QStringLiteral("%1 %2").arg(mnem, destLabel);
-        }
-        return formatInstructionText(formatter, instr, ops, va);
+        const QLatin1String mnem(instr.mnemonic == ZYDIS_MNEMONIC_CALL ? "call" : "jmp");
+        if(indirectMem)
+            return QStringLiteral("%1 qword ptr [%2]").arg(mnem, destLabel);
+        return QStringLiteral("%1 %2").arg(mnem, destLabel);
     }
 
-    void readScanChunk(DbgAdapter* adapter, const duint start, uint8_t* dest, const duint size)
+    bool isUnresolvedLazyGotTarget(DbgAdapter* adapter, const duint target)
+    {
+        duint rangeBase = 0;
+        duint rangeSize = 0;
+        if(!adapter->getRange(target, rangeBase, rangeSize) ||
+                target < rangeBase || target - rangeBase >= rangeSize)
+            return false;
+
+        uint8_t bytes[24] = {};
+        const auto avail = static_cast<size_t>(std::min<duint>(sizeof(bytes), rangeSize - (target - rangeBase)));
+        if(avail < 4 || !adapter->read(target, bytes, avail))
+            return false;
+
+        ZydisDecoder decoder;
+        ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+        size_t offset = 0;
+        ZydisDecodedInstruction instr{};
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        auto next = [&]
+        {
+            if(offset >= avail || !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, bytes + offset, avail - offset, &instr, ops)) || !instr.length)
+                return false;
+            offset += instr.length;
+            return true;
+        };
+        if(!next() || (instr.mnemonic == ZYDIS_MNEMONIC_ENDBR64 && !next()))
+            return false;
+        if(instr.mnemonic != ZYDIS_MNEMONIC_PUSH || instr.operand_count_visible < 1 || ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+            return false;
+        return next() && instr.mnemonic == ZYDIS_MNEMONIC_JMP;
+    }
+
+    bool readScanChunk(DbgAdapter* adapter, const duint start, uint8_t* dest, const duint size,
+                       const std::atomic<bool> & cancelled, const uint64_t expectedGeneration)
     {
         if(size == 0)
-            return;
+            return true;
         if(adapter->read(start, dest, size))
-            return;
+            return true;
 
         // Fall back to page-by-page reads so an unreadable hole does not abort the whole chunk.
         std::memset(dest, 0xCC, static_cast<size_t>(size));
         duint off = 0;
         while(off < size)
         {
+            if(cancelled.load(std::memory_order_relaxed) ||
+                    !adapter->isActive() || adapter->sessionGeneration() != expectedGeneration)
+                return false;
             const duint cur = start + off;
             const duint pageRem = kFallbackPageSize - (cur & (kFallbackPageSize - 1));
             const duint step = std::min<duint>(pageRem, size - off);
@@ -112,6 +190,7 @@ namespace
                 std::memset(dest + off, 0xCC, static_cast<size_t>(step));
             off += step;
         }
+        return true;
     }
 
     bool extractStaticMemoryAddress(const ZydisDecodedInstruction & instr,
@@ -125,17 +204,14 @@ namespace
             return false;
         if(op.mem.index != ZYDIS_REGISTER_NONE)
             return false;
-        if(op.mem.base == ZYDIS_REGISTER_RIP)
-        {
-            outAddr = va + instr.length + static_cast<duint>(op.mem.disp.value);
-            return true;
-        }
-        if(op.mem.base == ZYDIS_REGISTER_NONE && op.mem.disp.has_displacement)
-        {
-            outAddr = static_cast<duint>(op.mem.disp.value);
-            return true;
-        }
-        return false;
+        if(op.mem.base != ZYDIS_REGISTER_RIP && op.mem.base != ZYDIS_REGISTER_EIP &&
+                !(op.mem.base == ZYDIS_REGISTER_NONE && op.mem.disp.has_displacement))
+            return false;
+        uint64_t calc = 0;
+        if(!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instr, &op, va, &calc)))
+            return false;
+        outAddr = static_cast<duint>(calc);
+        return true;
     }
 
     struct CachedCallTarget
@@ -146,11 +222,26 @@ namespace
 
     struct ModuleScanMeta
     {
-        duint end = 0;
         QString name;
         bool hasSections = false;
+        std::vector<std::pair<duint, duint>> moduleRanges;
         std::vector<std::pair<duint, duint>> pltRanges;
     };
+
+    void appendPltSymbolsToRanges(DbgAdapter* adapter, const duint modBase,
+                                  std::vector<std::pair<duint, duint>> & pltRanges)
+    {
+        const auto syms = adapter->moduleSymbols(modBase);
+        for(const auto & sym : syms)
+        {
+            if(sym.kind != ElfBugSymbol_PltStub || sym.address == 0)
+                continue;
+            const duint len = sym.size > 0 ? sym.size : 1;
+            if(sym.address <= std::numeric_limits<duint>::max() - len)
+                pltRanges.emplace_back(sym.address, sym.address + len);
+        }
+        coalesceRanges(pltRanges);
+    }
 
     ReferenceMatch makeStringMatch(const duint va, const duint target,
                                    QString disasm, const QString & module, const QString & str)
@@ -177,6 +268,14 @@ namespace
         m.module = module;
         m.info = dest;
         return m;
+    }
+
+    int computePercent(const duint done, const duint total)
+    {
+        if(total == 0)
+            return 100;
+        const double ratio = (static_cast<double>(std::min(done, total)) * 100.0) / static_cast<double>(total);
+        return std::clamp(static_cast<int>(ratio), 0, 100);
     }
 }
 
@@ -216,54 +315,116 @@ QString referenceSearchTitle(DbgAdapter* adapter, const ReferenceSearchKind kind
 }
 
 std::vector<ReferenceScanRange> collectReferenceScanRanges(DbgAdapter* adapter,
-        const ReferenceSearchKind /*kind*/,
+        const ReferenceSearchKind kind,
         const ReferenceSearchScope scope,
         const duint anchorAddress,
-        const duint anchorSize)
+        const duint anchorSize,
+        const std::atomic<bool> & cancelled,
+        const uint64_t expectedGeneration)
 {
-    if(!adapter || !adapter->isActive())
+    auto stillValid = [&]()
+    {
+        return adapter && adapter->isActive() &&
+               adapter->sessionGeneration() == expectedGeneration &&
+               !cancelled.load(std::memory_order_relaxed);
+    };
+
+    if(!stillValid())
         return {};
 
     std::vector<ReferenceScanRange> ranges;
 
     if(scope == ReferenceSearchScope::CurrentRegion)
     {
+        if(anchorAddress == 0 || anchorSize > std::numeric_limits<duint>::max() - anchorAddress)
+            return {};
+
+        // For IntermodularCalls (or if a running target needs a map refresh), resolve images/sections first.
+        QVector<DbgMemoryPage> pages;
+        if(kind == ReferenceSearchKind::IntermodularCalls)
+        {
+            pages = adapter->memoryPages(true);
+            if(!stillValid())
+                return {};
+        }
+
         duint base = anchorAddress;
         duint size = anchorSize;
         if(size == 0)
         {
-            if(anchorAddress == 0 || !adapter->getRange(anchorAddress, base, size) || size == 0)
-                return {};
+            if(!adapter->getRange(anchorAddress, base, size) || size == 0)
+            {
+                if(kind == ReferenceSearchKind::StringReferences && !adapter->isPaused())
+                {
+                    (void)adapter->memoryPages(false);
+                    if(!stillValid() || !adapter->getRange(anchorAddress, base, size) || size == 0)
+                        return {};
+                }
+                else
+                {
+                    return {};
+                }
+            }
         }
+        if(base == 0 || size > std::numeric_limits<duint>::max() - base)
+            return {};
+        if(!adapter->isValidPtr(base) || !adapter->isCodePtr(base))
+            return {};
+
         duint modBase = 0;
         adapter->modBaseFromAddr(base, modBase);
         QString modName = moduleDisplayName(adapter, base, true);
         if(modName.isEmpty())
             modName = ToPtrString(base);
 
-        ReferenceScanRange r;
-        r.base = base;
-        r.size = size;
-        r.moduleBase = modBase;
-        r.moduleEnd = base + size;
-        r.moduleName = std::move(modName);
-        if(modBase != 0)
+        std::vector<std::pair<duint, duint>> moduleRanges;
+        std::vector<std::pair<duint, duint>> pltRanges;
+        if(kind == ReferenceSearchKind::IntermodularCalls)
         {
-            const QVector<DbgMemoryPage> pages = adapter->memoryPages(true);
-            for(const DbgMemoryPage & page : pages)
+            bool hasSections = false;
+            if(modBase != 0)
             {
-                if(page.moduleBase != modBase || page.size == 0)
-                    continue;
-                r.moduleEnd = std::max(r.moduleEnd, page.base + page.size);
-                if(!page.section.isEmpty())
-                    r.hasSectionHeaders = true;
-                if(isPltSectionName(page.section))
-                    r.pltRanges.emplace_back(page.base, page.base + page.size);
+                for(const DbgMemoryPage & page : pages)
+                {
+                    if(page.moduleBase != modBase || page.size == 0)
+                        continue;
+                    moduleRanges.emplace_back(page.base, page.base + page.size);
+                    if(!page.section.isEmpty())
+                        hasSections = true;
+                    if(isPltSectionName(page.section))
+                        pltRanges.emplace_back(page.base, page.base + page.size);
+                }
+                coalesceRanges(moduleRanges);
+                coalesceRanges(pltRanges);
+                if(!hasSections)
+                    appendPltSymbolsToRanges(adapter, modBase, pltRanges);
             }
+            if(moduleRanges.empty())
+                moduleRanges.emplace_back(base, base + size);
         }
-        ranges.push_back(std::move(r));
+
+        // Subtract PLT sections/stubs so CurrentRegion IntermodularCalls never emits stub jumps as callers.
+        const auto spans = (kind == ReferenceSearchKind::IntermodularCalls)
+                           ? subtractRanges(base, size, pltRanges)
+        : std::vector<std::pair<duint, duint>> {{base, base + size}};
+        for(const auto & [spanStart, spanEnd] : spans)
+        {
+            ReferenceScanRange r;
+            r.base = spanStart;
+            r.size = spanEnd - spanStart;
+            r.moduleBase = modBase;
+            r.moduleName = modName;
+            r.moduleRanges = moduleRanges;
+            r.pltRanges = pltRanges;
+            ranges.push_back(std::move(r));
+        }
         return ranges;
     }
+
+    // Refresh maps and resolve ELF images/sections BEFORE looking up CurrentModule so running targets stay fresh.
+    const QVector<DbgMemoryPage> pages = adapter->memoryPages(true);
+    if(!stillValid())
+        return {};
 
     duint targetModBase = 0;
     if(scope == ReferenceSearchScope::CurrentModule)
@@ -272,7 +433,6 @@ std::vector<ReferenceScanRange> collectReferenceScanRanges(DbgAdapter* adapter,
             return {};
     }
 
-    const QVector<DbgMemoryPage> pages = adapter->memoryPages(true);
     std::unordered_map<duint, ModuleScanMeta> modMeta;
     for(const DbgMemoryPage & page : pages)
     {
@@ -284,7 +444,7 @@ std::vector<ReferenceScanRange> collectReferenceScanRanges(DbgAdapter* adapter,
             continue;
 
         ModuleScanMeta & meta = modMeta[page.moduleBase];
-        meta.end = std::max(meta.end, page.base + page.size);
+        meta.moduleRanges.emplace_back(page.base, page.base + page.size);
         if(!page.section.isEmpty())
             meta.hasSections = true;
         if(isPltSectionName(page.section))
@@ -297,11 +457,23 @@ std::vector<ReferenceScanRange> collectReferenceScanRanges(DbgAdapter* adapter,
         }
     }
 
+    for(auto & [modBase, meta] : modMeta)
+    {
+        coalesceRanges(meta.moduleRanges);
+        coalesceRanges(meta.pltRanges);
+        if(kind == ReferenceSearchKind::IntermodularCalls && !meta.hasSections)
+        {
+            if(!stillValid())
+                return {};
+            appendPltSymbolsToRanges(adapter, modBase, meta.pltRanges);
+        }
+    }
+
     for(const DbgMemoryPage & page : pages)
     {
         if(page.size == 0 || page.moduleBase == 0)
             continue;
-        if(!page.perms.contains(QLatin1Char('r')) || !page.perms.contains(QLatin1Char('x')))
+        if(!page.executableCode)
             continue;
         if(isPltSectionName(page.section))
             continue;
@@ -310,40 +482,61 @@ std::vector<ReferenceScanRange> collectReferenceScanRanges(DbgAdapter* adapter,
         if(it == modMeta.end())
             continue;
 
-        ReferenceScanRange r;
-        r.base = page.base;
-        r.size = page.size;
-        r.moduleBase = page.moduleBase;
-        r.moduleEnd = it->second.end;
-        r.moduleName = it->second.name;
-        r.hasSectionHeaders = it->second.hasSections;
-        r.pltRanges = it->second.pltRanges;
-        ranges.push_back(std::move(r));
+        const auto spans = (kind == ReferenceSearchKind::IntermodularCalls && !it->second.hasSections && !it->second.pltRanges.empty())
+                           ? subtractRanges(page.base, page.size, it->second.pltRanges)
+        : std::vector<std::pair<duint, duint>> {{page.base, page.base + page.size}};
+        for(const auto & [spanStart, spanEnd] : spans)
+        {
+            ReferenceScanRange r;
+            r.base = spanStart;
+            r.size = spanEnd - spanStart;
+            r.moduleBase = page.moduleBase;
+            r.moduleName = it->second.name;
+            r.moduleRanges = it->second.moduleRanges;
+            r.pltRanges = it->second.pltRanges;
+            ranges.push_back(std::move(r));
+        }
     }
     return ranges;
 }
 
-void scanReferences(DbgAdapter* adapter,
-                    const ReferenceSearchKind kind,
-                    const std::vector<ReferenceScanRange> & ranges,
-                    const std::atomic<bool> & cancelled,
-                    const ReferenceBatchCallback & onBatch)
+ReferenceScanStatus scanReferences(DbgAdapter* adapter,
+                                   const ReferenceSearchKind kind,
+                                   const std::vector<ReferenceScanRange> & ranges,
+                                   const std::atomic<bool> & cancelled,
+                                   const uint64_t expectedGeneration,
+                                   const ReferenceBatchCallback & onBatch)
 {
-    if(!adapter || ranges.empty())
+    auto sessionValid = [&]()
     {
-        if(onBatch && !cancelled.load(std::memory_order_relaxed))
+        return adapter && adapter->isActive() && adapter->sessionGeneration() == expectedGeneration;
+    };
+
+    if(cancelled.load(std::memory_order_relaxed))
+        return ReferenceScanStatus::Cancelled;
+    if(!sessionValid())
+        return ReferenceScanStatus::Aborted;
+
+    if(ranges.empty())
+    {
+        if(onBatch)
             onBatch(100, {}, {});
-        return;
+        return ReferenceScanStatus::Completed;
     }
 
     duint totalBytes = 0;
     for(const auto & r : ranges)
-        totalBytes += r.size;
+    {
+        if(totalBytes > std::numeric_limits<duint>::max() - r.size)
+            totalBytes = std::numeric_limits<duint>::max();
+        else
+            totalBytes += r.size;
+    }
     if(totalBytes == 0)
     {
-        if(onBatch && !cancelled.load(std::memory_order_relaxed))
+        if(onBatch)
             onBatch(100, {}, {});
-        return;
+        return ReferenceScanStatus::Completed;
     }
 
     ZydisDecoder decoder;
@@ -396,7 +589,7 @@ void scanReferences(DbgAdapter* adapter,
         auto [it, inserted] = stringCache.try_emplace(target);
         if(inserted)
         {
-            if(DbgGetStringAt(target, strBuf) && strBuf[0] != '\0')
+            if(DbgGetStringAt(adapter, target, strBuf) && strBuf[0] != '\0')
                 it->second = QString::fromUtf8(strBuf);
         }
         return it->second;
@@ -405,8 +598,10 @@ void scanReferences(DbgAdapter* adapter,
     duint prevModuleBase = 0;
     for(const ReferenceScanRange & range : ranges)
     {
-        if(cancelled.load(std::memory_order_relaxed) || !adapter->isActive())
-            return;
+        if(cancelled.load(std::memory_order_relaxed))
+            return ReferenceScanStatus::Cancelled;
+        if(!sessionValid())
+            return ReferenceScanStatus::Aborted;
 
         if(range.moduleBase != prevModuleBase)
         {
@@ -419,8 +614,10 @@ void scanReferences(DbgAdapter* adapter,
         duint offset = 0;
         while(offset < range.size)
         {
-            if(cancelled.load(std::memory_order_relaxed) || !adapter->isActive())
-                return;
+            if(cancelled.load(std::memory_order_relaxed))
+                return ReferenceScanStatus::Cancelled;
+            if(!sessionValid())
+                return ReferenceScanStatus::Aborted;
 
             const duint chunkStart = range.base + offset;
             const duint remaining = range.size - offset;
@@ -428,7 +625,8 @@ void scanReferences(DbgAdapter* adapter,
             const duint decodeLimit = std::min<duint>(remaining, kScanChunkSize);
 
             buffer.resize(static_cast<size_t>(readLen));
-            readScanChunk(adapter, chunkStart, buffer.data(), readLen);
+            if(!readScanChunk(adapter, chunkStart, buffer.data(), readLen, cancelled, expectedGeneration))
+                return cancelled.load(std::memory_order_relaxed) ? ReferenceScanStatus::Cancelled : ReferenceScanStatus::Aborted;
 
             duint i = 0;
             uint32_t instrCounter = 0;
@@ -436,10 +634,11 @@ void scanReferences(DbgAdapter* adapter,
             {
                 if((++instrCounter & 0x3FFu) == 0)
                 {
-                    if(cancelled.load(std::memory_order_relaxed) || !adapter->isActive())
-                        return;
-                    const duint done = std::min<duint>(scannedBytes + offset + i, totalBytes);
-                    const int pct = static_cast<int>((done * 100) / totalBytes);
+                    if(cancelled.load(std::memory_order_relaxed))
+                        return ReferenceScanStatus::Cancelled;
+                    if(!sessionValid())
+                        return ReferenceScanStatus::Aborted;
+                    const int pct = computePercent(scannedBytes + offset + i, totalBytes);
                     flush(std::min(pct, 99), range.moduleName, false);
                 }
 
@@ -473,15 +672,15 @@ void scanReferences(DbgAdapter* adapter,
                             {
                                 hasTarget = extractStaticMemoryAddress(instr, op, va, target);
                             }
-                            else if(op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !op.imm.is_relative)
+                            else if(op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !op.imm.is_relative && op.size >= 32)
                             {
                                 target = static_cast<duint>(op.imm.value.u);
-                                if(instr.operand_width > 0 && instr.operand_width < 64)
-                                    target &= ((duint{1} << instr.operand_width) - 1);
+                                if(instr.operand_width == 32)
+                                    target &= 0xFFFFFFFFu;
                                 hasTarget = true;
                             }
 
-                            if(!hasTarget || target < kMinStringAddress)
+                            if(!hasTarget || target < kMinValidAddress || static_cast<dsint>(target) < 0)
                                 continue;
                             if(hasPrevTarget && target == prevTarget)
                                 continue;
@@ -496,8 +695,7 @@ void scanReferences(DbgAdapter* adapter,
                                 batch.push_back(makeStringMatch(va, target, formattedDisasm, range.moduleName, *found));
                                 if(batch.size() >= kBatchFlushCount)
                                 {
-                                    const duint done = std::min<duint>(scannedBytes + offset + i, totalBytes);
-                                    const int pct = static_cast<int>((done * 100) / totalBytes);
+                                    const int pct = computePercent(scannedBytes + offset + i, totalBytes);
                                     flush(std::min(pct, 99), range.moduleName, false);
                                 }
                             }
@@ -507,20 +705,22 @@ void scanReferences(DbgAdapter* adapter,
                 else // IntermodularCalls
                 {
                     if((instr.mnemonic == ZYDIS_MNEMONIC_CALL || instr.mnemonic == ZYDIS_MNEMONIC_JMP) &&
+                            instr.meta.branch_type != ZYDIS_BRANCH_TYPE_FAR &&
                             instr.operand_count_visible >= 1)
                     {
                         const ZydisDecodedOperand & op0 = ops[0];
                         if(op0.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
                         {
                             uint64_t target = 0;
-                            if(ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instr, &op0, va, &target)) && target >= kMinStringAddress)
+                            if(ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&instr, &op0, va, &target)) &&
+                                    target >= kMinValidAddress && static_cast<dsint>(target) >= 0)
                             {
                                 const bool inPlt = isAddressInRanges(target, range.pltRanges);
-                                const bool inOwnModule = range.moduleBase != 0 &&
-                                                         target >= range.moduleBase && target < range.moduleEnd;
+                                const bool inOwnModule = !range.moduleRanges.empty() &&
+                                                         isAddressInRanges(target, range.moduleRanges);
 
                                 // Fast-path reject internal branches without locking the symbol table or demangling.
-                                if(inPlt || !inOwnModule || !range.hasSectionHeaders)
+                                if(inPlt || !inOwnModule)
                                 {
                                     if(branchCache.size() >= kMaxScanCacheEntries)
                                         branchCache.clear();
@@ -532,17 +732,11 @@ void scanReferences(DbgAdapter* adapter,
                                             if(adapter->labelFromAddr(target, lblBuf, sizeof(lblBuf)) && lblBuf[0] != '\0')
                                                 it->second = CachedCallTarget{target, QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf))};
                                         }
-                                        else if(inOwnModule)
-                                        {
-                                            // Section-header-stripped binary: only match exact synthetic PLT labels.
-                                            if(adapter->labelFromAddr(target, lblBuf, sizeof(lblBuf)) &&
-                                                    std::strncmp(lblBuf, "JMP.&", 5) == 0)
-                                                it->second = CachedCallTarget{target, QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf))};
-                                        }
                                         else
                                         {
                                             duint targetMod = 0;
-                                            if(adapter->modBaseFromAddr(target, targetMod) &&
+                                            if(adapter->isCodePtr(target) &&
+                                                    adapter->modBaseFromAddr(target, targetMod) &&
                                                     targetMod != 0 && targetMod != range.moduleBase)
                                             {
                                                 it->second = CachedCallTarget{target, formatCallDestination(adapter, target)};
@@ -553,16 +747,17 @@ void scanReferences(DbgAdapter* adapter,
                                     {
                                         batch.push_back(makeCallMatch(
                                                             va, it->second->destAddress,
-                                                            formatCallDisassembly(formatter, instr, ops, va, it->second->label, false),
+                                                            formatCallDisassembly(instr, it->second->label, false),
                                                             range.moduleName, it->second->label));
                                     }
                                 }
                             }
                         }
-                        else if(op0.type == ZYDIS_OPERAND_TYPE_MEMORY)
+                        else if(op0.type == ZYDIS_OPERAND_TYPE_MEMORY && op0.size == 64)
                         {
                             duint gotAddr = 0;
-                            if(extractStaticMemoryAddress(instr, op0, va, gotAddr) && gotAddr >= kMinStringAddress)
+                            if(extractStaticMemoryAddress(instr, op0, va, gotAddr) &&
+                                    gotAddr >= kMinValidAddress && static_cast<dsint>(gotAddr) >= 0)
                             {
                                 if(gotCallCache.size() >= kMaxScanCacheEntries)
                                     gotCallCache.clear();
@@ -570,14 +765,28 @@ void scanReferences(DbgAdapter* adapter,
                                 if(inserted)
                                 {
                                     duint resolved = 0;
-                                    duint targetMod = 0;
-                                    if(adapter->read(gotAddr, &resolved, sizeof(resolved)) && resolved != 0 &&
-                                            adapter->modBaseFromAddr(resolved, targetMod) &&
-                                            targetMod != 0 && targetMod != range.moduleBase)
+                                    const bool readOk = adapter->isValidPtr(gotAddr) &&
+                                                        adapter->read(gotAddr, &resolved, sizeof(resolved));
+                                    if(readOk && resolved != 0 && adapter->isCodePtr(resolved))
                                     {
-                                        it->second = CachedCallTarget{resolved, formatCallDestination(adapter, resolved)};
+                                        duint targetMod = 0;
+                                        if(adapter->modBaseFromAddr(resolved, targetMod) && targetMod != 0)
+                                        {
+                                            if(targetMod != range.moduleBase)
+                                            {
+                                                it->second = CachedCallTarget{resolved, formatCallDestination(adapter, resolved)};
+                                            }
+                                            else if(isUnresolvedLazyGotTarget(adapter, resolved) &&
+                                                    adapter->labelFromAddr(gotAddr, lblBuf, sizeof(lblBuf)) &&
+                                                    lblBuf[0] == '&')
+                                            {
+                                                it->second = CachedCallTarget{gotAddr, QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf))};
+                                            }
+                                        }
                                     }
-                                    else if(adapter->labelFromAddr(gotAddr, lblBuf, sizeof(lblBuf)) && lblBuf[0] == '&')
+                                    else if(readOk && (resolved == 0 || !adapter->isValidPtr(resolved)) &&
+                                            adapter->labelFromAddr(gotAddr, lblBuf, sizeof(lblBuf)) &&
+                                            lblBuf[0] == '&')
                                     {
                                         it->second = CachedCallTarget{gotAddr, QStringLiteral("<%1>").arg(QString::fromUtf8(lblBuf))};
                                     }
@@ -586,7 +795,7 @@ void scanReferences(DbgAdapter* adapter,
                                 {
                                     batch.push_back(makeCallMatch(
                                                         va, it->second->destAddress,
-                                                        formatCallDisassembly(formatter, instr, ops, va, it->second->label, true),
+                                                        formatCallDisassembly(instr, it->second->label, true),
                                                         range.moduleName, it->second->label));
                                 }
                             }
@@ -598,7 +807,8 @@ void scanReferences(DbgAdapter* adapter,
                             ops[1].size == 64)
                     {
                         duint gotAddr = 0;
-                        if(extractStaticMemoryAddress(instr, ops[1], va, gotAddr) && gotAddr >= kMinStringAddress)
+                        if(extractStaticMemoryAddress(instr, ops[1], va, gotAddr) &&
+                                gotAddr >= kMinValidAddress && static_cast<dsint>(gotAddr) >= 0)
                         {
                             if(movGotCache.size() >= kMaxScanCacheEntries)
                                 movGotCache.clear();
@@ -607,7 +817,8 @@ void scanReferences(DbgAdapter* adapter,
                             {
                                 duint resolved = 0;
                                 duint targetMod = 0;
-                                if(adapter->read(gotAddr, &resolved, sizeof(resolved)) && resolved != 0 &&
+                                if(adapter->isValidPtr(gotAddr) &&
+                                        adapter->read(gotAddr, &resolved, sizeof(resolved)) && resolved != 0 &&
                                         adapter->isCodePtr(resolved) &&
                                         adapter->modBaseFromAddr(resolved, targetMod) &&
                                         targetMod != 0 && targetMod != range.moduleBase)
@@ -627,8 +838,7 @@ void scanReferences(DbgAdapter* adapter,
 
                     if(batch.size() >= kBatchFlushCount)
                     {
-                        const duint done = std::min<duint>(scannedBytes + offset + i, totalBytes);
-                        const int pct = static_cast<int>((done * 100) / totalBytes);
+                        const int pct = computePercent(scannedBytes + offset + i, totalBytes);
                         flush(std::min(pct, 99), range.moduleName, false);
                     }
                 }
@@ -640,10 +850,15 @@ void scanReferences(DbgAdapter* adapter,
         }
 
         scannedBytes += range.size;
-        const int pct = static_cast<int>((std::min<duint>(scannedBytes, totalBytes) * 100) / totalBytes);
+        const int pct = computePercent(scannedBytes, totalBytes);
         flush(std::min(pct, 99), range.moduleName, false);
     }
 
-    if(!cancelled.load(std::memory_order_relaxed))
-        flush(100, {}, true);
+    if(cancelled.load(std::memory_order_relaxed))
+        return ReferenceScanStatus::Cancelled;
+    if(!sessionValid())
+        return ReferenceScanStatus::Aborted;
+
+    flush(100, {}, true);
+    return ReferenceScanStatus::Completed;
 }

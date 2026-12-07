@@ -414,10 +414,12 @@ std::vector<ElfBugModuleSymbol> DbgAdapter::moduleSymbols(const duint modBase) c
     return ElfBugModuleSymbolList(mDebugger, modBase, mUndecorateSymbols.load(std::memory_order_relaxed));
 }
 
-QVector<DbgMemoryPage> DbgAdapter::memoryPages(const bool sectionView) const
+QVector<DbgMemoryPage> DbgAdapter::memoryPages(const bool sectionView)
 {
     if(!isActive())
         return {};
+    if(ElfBugHasPendingImages(mDebugger, false) && ElfBugResolveImages(mDebugger, false))
+        emit symbolsUpdated();
     const auto rows = ElfBugMemoryMap(mDebugger, sectionView);
     QVector<DbgMemoryPage> pages;
     pages.reserve(static_cast<int>(rows.size()));
@@ -433,6 +435,7 @@ QVector<DbgMemoryPage> DbgAdapter::memoryPages(const bool sectionView) const
         page.section = QString::fromUtf8(row.section);
         page.sections = QString::fromUtf8(row.sections);
         page.info = QString::fromUtf8(row.info);
+        page.executableCode = row.executable_code;
         pages.push_back(std::move(page));
     }
     return pages;
@@ -491,6 +494,131 @@ bool DbgAdapter::deleteBreakpoint(const duint addr)
     emit breakpointsChanged();
     scheduleBreakpointRefresh();
     return true;
+}
+
+size_t DbgAdapter::setBreakpoints(const std::vector<duint> & addrs)
+{
+    if(!isActive() || addrs.empty())
+        return 0;
+    if(addrs.size() == 1)
+    {
+        const duint addr = addrs.front();
+        if(!isCodePtr(addr))
+            return 0;
+        return setBreakpoint(addr) ? 1 : 0;
+    }
+
+    size_t attempted = 0;
+    size_t changed = 0;
+    for(const duint addr : addrs)
+    {
+        if(addr == 0 || !isCodePtr(addr))
+            continue;
+        if(ElfBugHasBreakpoint(mDebugger, addr))
+        {
+            if(ElfBugIsBreakpointEffective(mDebugger, addr))
+                continue;
+            ++attempted;
+            if(ElfBugSetBreakpointEnabled(mDebugger, addr, true))
+                ++changed;
+            continue;
+        }
+        ++attempted;
+        if(ElfBugSetBreakpoint(mDebugger, addr))
+            ++changed;
+    }
+    if(attempted == 0)
+        return 0;
+    emit logMessage(QStringLiteral("[x64dbg] %1/%2 breakpoint(s) set").arg(changed).arg(attempted));
+    if(changed > 0)
+        emit breakpointsChanged();
+    scheduleBreakpointRefresh();
+    return changed;
+}
+
+size_t DbgAdapter::deleteBreakpoints(const std::vector<duint> & addrs)
+{
+    if(!isActive() || addrs.empty())
+        return 0;
+    if(addrs.size() == 1)
+        return ElfBugHasBreakpoint(mDebugger, addrs.front()) && deleteBreakpoint(addrs.front()) ? 1 : 0;
+
+    size_t attempted = 0;
+    std::vector<duint> removed;
+    removed.reserve(addrs.size());
+    for(const duint addr : addrs)
+    {
+        if(addr == 0 || !ElfBugHasBreakpoint(mDebugger, addr))
+            continue;
+        ++attempted;
+        if(ElfBugDeleteBreakpoint(mDebugger, addr))
+            removed.push_back(addr);
+    }
+    if(attempted == 0)
+        return 0;
+    if(!removed.empty())
+    {
+        std::lock_guard lock(mBreakpointNameMutex);
+        for(const duint addr : removed)
+            mBreakpointNames.remove(addr);
+    }
+    emit logMessage(QStringLiteral("[x64dbg] %1/%2 breakpoint(s) removed").arg(removed.size()).arg(attempted));
+    if(!removed.empty())
+        emit breakpointsChanged();
+    scheduleBreakpointRefresh();
+    return removed.size();
+}
+
+size_t DbgAdapter::toggleBreakpoints(const std::vector<duint> & addrs)
+{
+    if(!isActive() || addrs.empty())
+        return 0;
+    if(addrs.size() == 1)
+    {
+        const duint addr = addrs.front();
+        if(!ElfBugHasBreakpoint(mDebugger, addr) && !isCodePtr(addr))
+            return 0;
+        return toggleBreakpoint(addr) ? 1 : 0;
+    }
+
+    size_t added = 0;
+    size_t enabled = 0;
+    std::vector<duint> removed;
+    for(const duint addr : addrs)
+    {
+        if(addr == 0)
+            continue;
+        if(ElfBugHasBreakpoint(mDebugger, addr))
+        {
+            if(ElfBugIsBreakpointEffective(mDebugger, addr))
+            {
+                if(ElfBugDeleteBreakpoint(mDebugger, addr))
+                    removed.push_back(addr);
+            }
+            else if(ElfBugSetBreakpointEnabled(mDebugger, addr, true))
+            {
+                ++enabled;
+            }
+        }
+        else if(isCodePtr(addr) && ElfBugSetBreakpoint(mDebugger, addr))
+        {
+            ++added;
+        }
+    }
+    if(!removed.empty())
+    {
+        std::lock_guard lock(mBreakpointNameMutex);
+        for(const duint addr : removed)
+            mBreakpointNames.remove(addr);
+    }
+    const size_t totalChanged = added + enabled + removed.size();
+    if(totalChanged == 0)
+        return 0;
+    emit logMessage(QStringLiteral("[x64dbg] %1 breakpoint(s) toggled (%2 set, %3 removed)")
+                    .arg(totalChanged).arg(added + enabled).arg(removed.size()));
+    emit breakpointsChanged();
+    scheduleBreakpointRefresh();
+    return totalChanged;
 }
 
 bool DbgAdapter::setBreakpointEnabled(const duint addr, const bool enabled)
@@ -1030,6 +1158,7 @@ void DbgAdapter::onExec(void* userdata)
     }
     self->mSessionGeneration.fetch_add(1, std::memory_order_acq_rel);
     emit self->logMessage(QStringLiteral("[x64dbg] %1").arg(tr("The debuggee replaced its image with execve")));
+    emit self->imageReplaced();
     emit self->breakpointsChanged();
     emit self->symbolsUpdated();
     self->scheduleSymbolResolve();

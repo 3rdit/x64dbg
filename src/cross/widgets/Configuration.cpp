@@ -771,6 +771,7 @@ void Configuration::readBools()
             it.value() = boolFromConfig(category, it.key());
         }
     }
+    BridgeSetOnlyCipAutoComments(Bools[QStringLiteral("Disassembler")][QStringLiteral("OnlyCipAutoComments")]);
 }
 
 void Configuration::writeBools()
@@ -926,6 +927,8 @@ void Configuration::setBool(const QString & category, const QString & id, const 
         if(Bools[category].contains(id))
         {
             Bools[category][id] = b;
+            if(category == QLatin1String("Disassembler") && id == QLatin1String("OnlyCipAutoComments"))
+                BridgeSetOnlyCipAutoComments(b);
             return;
         }
         if(noMoreMsgbox)

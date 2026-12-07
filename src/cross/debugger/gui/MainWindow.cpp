@@ -77,6 +77,7 @@ MainWindow::MainWindow(const QString & settingsPath, QWidget* parent)
     connect(mAdapter, &DbgAdapter::processExited, this, &MainWindow::onProcessExited, Qt::QueuedConnection);
     connect(mAdapter, &DbgAdapter::processDetached, this, &MainWindow::onProcessDetached, Qt::QueuedConnection);
     connect(mAdapter, &DbgAdapter::sessionEnded, this, &MainWindow::onSessionEnded, Qt::QueuedConnection);
+    connect(mAdapter, &DbgAdapter::imageReplaced, mReferencesView, &ReferenceManager::onSessionEnded, Qt::QueuedConnection);
     connect(mAdapter, &DbgAdapter::registersUpdated, this, [this](const REGDUMP & dump)
     {
         mRegisters->setRegisters(&dump);
@@ -110,7 +111,8 @@ MainWindow::~MainWindow()
 {
     endDebugThread(mAttachedSession);
 
-    if(mRetiringThread && !mRetiringThread->wait(kDetachWaitMs))
+    const bool workersStuck = mReferencesView && !mReferencesView->waitForRetiringWorkers(kDetachWaitMs);
+    if((mRetiringThread && !mRetiringThread->wait(kDetachWaitMs)) || workersStuck)
         mAdapter->setParent(nullptr);
 }
 

@@ -16,6 +16,16 @@ struct DumpMemoryProvider : MemoryProvider
         mParser = parser;
     }
 
+    void set64Bit(bool is64)
+    {
+        mIs64Bit = is64;
+    }
+
+    bool is64Bit() const override
+    {
+        return mIs64Bit;
+    }
+
     bool read(duint addr, void* dest, duint size) override
     {
         auto block = getDumpedBlock(addr);
@@ -84,6 +94,7 @@ private:
     }
 
     udmpparser::UserDumpParser* mParser = nullptr;
+    bool mIs64Bit = true;
 };
 
 struct GlobalArchitecture : Architecture
@@ -454,6 +465,11 @@ struct PeFileParser : FileParser, MemoryProvider
         return mDisasm64;
     }
 
+    bool is64Bit() const override
+    {
+        return mDisasm64;
+    }
+
     std::vector<MemoryRegion> MemoryRegions() const override
     {
         std::vector<MemoryRegion> regions;
@@ -576,7 +592,9 @@ std::unique_ptr<FileParser> FileParser::Create(const uint8_t* begin, const uint8
             return nullptr;
         }
 
-        gArchitecture.setDisasm64(parser->disasm64());
+        const bool is64 = parser->disasm64();
+        gArchitecture.setDisasm64(is64);
+        parser->mMemory.set64Bit(is64);
         parser->mMemory.setParser(&parser->mDmp);
         DbgSetMemoryProvider(&parser->mMemory);
         return parser;

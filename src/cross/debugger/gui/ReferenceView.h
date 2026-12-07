@@ -2,6 +2,8 @@
 
 #include <BasicView/StdSearchListView.h>
 #include <QElapsedTimer>
+#include <QList>
+#include <QPointer>
 #include <QTabWidget>
 #include <atomic>
 #include <deque>
@@ -34,6 +36,7 @@ public:
     void cancelScan();
     void focusSearchBox();
     void refreshViewport();
+    [[nodiscard]] QThread* takeWorker();
 
     [[nodiscard]] bool isScanning() const;
     [[nodiscard]] duint matchCount() const;
@@ -70,14 +73,15 @@ private:
         int percent = 0;
         bool preparing = true;
         bool finished = false;
-        bool cancelled = false;
+        ReferenceScanStatus status = ReferenceScanStatus::Completed;
         bool noRanges = false;
         qint64 elapsedMs = 0;
     };
 
     void setupColumns();
     void setupActions();
-    void finishScan(bool cancelled, bool noRanges, qint64 elapsedMs);
+    void finishScan(ReferenceScanStatus status, bool noRanges, qint64 elapsedMs);
+    void joinCompletedWorker();
     void updateCountLabel();
     void dismissPopups();
     [[nodiscard]] std::vector<duint> selectedRows() const;
@@ -86,6 +90,7 @@ private:
     DbgAdapter* mAdapter = nullptr;
     ReferenceSearchKind mKind;
     Table* mMainTable = nullptr;
+    Table* mSearchTable = nullptr;
 
     QProgressBar* mProgress = nullptr;
     QPushButton* mCancelButton = nullptr;
@@ -122,6 +127,7 @@ public:
 
     bool startSearch(ReferenceSearchKind kind, ReferenceSearchScope scope,
                      duint anchorAddress, duint anchorSize = 0);
+    bool waitForRetiringWorkers(unsigned long timeoutMs);
 
     [[nodiscard]] ReferenceView* currentReferenceView() const;
 
@@ -142,8 +148,12 @@ private slots:
 
 private:
     void clearTabs();
+    void retireView(ReferenceView* view);
+    void retireWorker(QThread* worker);
 
     Architecture* mArchitecture = nullptr;
     DbgAdapter* mAdapter = nullptr;
     QPushButton* mCloseAllTabs = nullptr;
+    QList<QPointer<ReferenceView>> mRetiringViews;
+    QList<QPointer<QThread>> mRetiringWorkers;
 };
