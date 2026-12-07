@@ -13,13 +13,16 @@
 #include <memory>
 
 #include "core/DbgAdapter.h"
+#include "core/ReferenceScanner.h"
 
 class QAction;
+class QMenu;
 class QThread;
 class BreakpointsView;
 class CPUStack;
 class GotoDialog;
 class MemoryMapView;
+class ReferenceManager;
 class SymbolView;
 class ThreadView;
 
@@ -51,6 +54,7 @@ private slots:
     void onToggleBreakpoint();
     void onGotoExpression();
     void onGotoOrigin();
+    void onDisassemblyContextMenu(const QPoint & pos);
     void onReleaseNotes();
     void onAbout();
     void onProcessCreated(duint entryPoint);
@@ -76,6 +80,10 @@ private:
     void followInDisasm(duint address);
     void followInDump(duint address);
     void followInMemoryMap(duint address);
+    void startReferenceSearch(ReferenceSearchKind kind, ReferenceSearchScope scope,
+                              duint anchorAddress = 0, duint anchorSize = 0);
+    [[nodiscard]] duint currentDisasmAnchor() const;
+    void populateSearchMenu(QMenu* menu);
     void setupActions();
     void setupMenus();
     void setupToolBar();
@@ -107,6 +115,9 @@ private:
     QAction* mActionToggleBp = nullptr;
     QAction* mActionGotoExpression = nullptr;
     QAction* mActionGotoOrigin = nullptr;
+    QAction* mActionFindStringsModule = nullptr;
+    QAction* mActionFindCallsModule = nullptr;
+    QMenu* mMenuSearch = nullptr;
     GotoDialog* mGotoDialog = nullptr;
     QTabWidget* mTabWidget = nullptr;
     QWidget* mCpuTab = nullptr;
@@ -116,6 +127,7 @@ private:
     BreakpointsView* mBreakpointsView = nullptr;
     ThreadView* mThreadView = nullptr;
     MemoryMapView* mMemoryMapView = nullptr;
+    ReferenceManager* mReferencesView = nullptr;
     SymbolView* mSymbolView = nullptr;
     RegistersView* mRegisters = nullptr;
     QTextBrowser* mLog = nullptr;

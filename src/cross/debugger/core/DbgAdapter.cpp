@@ -414,6 +414,50 @@ std::vector<ElfBugModuleSymbol> DbgAdapter::moduleSymbols(const duint modBase) c
     return ElfBugModuleSymbolList(mDebugger, modBase, mUndecorateSymbols.load(std::memory_order_relaxed));
 }
 
+QVector<DbgMemoryPage> DbgAdapter::memoryPages(const bool sectionView) const
+{
+    if(!isActive())
+        return {};
+    const auto rows = ElfBugMemoryMap(mDebugger, sectionView);
+    QVector<DbgMemoryPage> pages;
+    pages.reserve(static_cast<int>(rows.size()));
+    for(const auto & row : rows)
+    {
+        DbgMemoryPage page;
+        page.base = row.base;
+        page.size = row.size;
+        page.moduleBase = row.module_base;
+        page.type = row.type;
+        page.party = row.party;
+        page.perms = QString::fromLatin1(row.perms);
+        page.section = QString::fromUtf8(row.section);
+        page.sections = QString::fromUtf8(row.sections);
+        page.info = QString::fromUtf8(row.info);
+        pages.push_back(std::move(page));
+    }
+    return pages;
+}
+
+bool DbgAdapter::setBreakpoint(const duint addr)
+{
+    if(!isActive())
+        return false;
+
+    if(ElfBugHasBreakpoint(mDebugger, addr))
+    {
+        if(ElfBugIsBreakpointEffective(mDebugger, addr))
+            return true;
+        return setBreakpointEnabled(addr, true);
+    }
+
+    if(!ElfBugSetBreakpoint(mDebugger, addr))
+        return false;
+    emit logMessage(QStringLiteral("[x64dbg] Breakpoint set: %1").arg(ToPtrString(addr)));
+    emit breakpointsChanged();
+    scheduleBreakpointRefresh();
+    return true;
+}
+
 bool DbgAdapter::toggleBreakpoint(const duint addr)
 {
     if(!isActive())
@@ -426,12 +470,7 @@ bool DbgAdapter::toggleBreakpoint(const duint addr)
         return setBreakpointEnabled(addr, true);
     }
 
-    if(!ElfBugSetBreakpoint(mDebugger, addr))
-        return false;
-    emit logMessage(QStringLiteral("[x64dbg] Breakpoint set: %1").arg(ToPtrString(addr)));
-    emit breakpointsChanged();
-    scheduleBreakpointRefresh();
-    return true;
+    return setBreakpoint(addr);
 }
 
 bool DbgAdapter::deleteBreakpoint(const duint addr)
@@ -793,23 +832,7 @@ void DbgAdapter::refreshMemoryMap()
     if(!isActive())
         return;
     const auto prevModules = ElfBugModuleList(mDebugger);
-    const auto rows = ElfBugMemoryMap(mDebugger, mMemoryMapSectionView);
-    QVector<DbgMemoryPage> pages;
-    pages.reserve(static_cast<int>(rows.size()));
-    for(const auto & row : rows)
-    {
-        DbgMemoryPage page;
-        page.base = row.base;
-        page.size = row.size;
-        page.moduleBase = row.module_base;
-        page.type = row.type;
-        page.party = row.party;
-        page.perms = QString::fromLatin1(row.perms);
-        page.section = QString::fromUtf8(row.section);
-        page.sections = QString::fromUtf8(row.sections);
-        page.info = QString::fromUtf8(row.info);
-        pages.push_back(page);
-    }
+    const QVector<DbgMemoryPage> pages = memoryPages(mMemoryMapSectionView);
     if(!isActive() || mSessionGeneration.load(std::memory_order_acquire) != generation)
         return;
     emit memoryMapUpdated(pages);

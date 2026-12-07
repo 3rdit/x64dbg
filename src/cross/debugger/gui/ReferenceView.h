@@ -1,0 +1,149 @@
+#pragma once
+
+#include <BasicView/StdSearchListView.h>
+#include <QElapsedTimer>
+#include <QTabWidget>
+#include <atomic>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "core/DbgAdapter.h"
+#include "core/ReferenceScanner.h"
+
+class Architecture;
+class QAction;
+class QLabel;
+class QMenu;
+class QProgressBar;
+class QPushButton;
+class QThread;
+class QTimer;
+
+class ReferenceView : public StdSearchListView
+{
+    Q_OBJECT
+
+public:
+    ReferenceView(Architecture* architecture, DbgAdapter* adapter,
+                  ReferenceSearchKind kind, QWidget* parent = nullptr);
+    ~ReferenceView() override;
+
+    void startSearch(ReferenceSearchScope scope, duint anchorAddress, duint anchorSize = 0);
+    void cancelScan();
+    void focusSearchBox();
+    void refreshViewport();
+
+    [[nodiscard]] bool isScanning() const;
+    [[nodiscard]] duint matchCount() const;
+
+signals:
+    void followDisasmRequested(duint address);
+    void followDumpRequested(duint address);
+    void logMessage(const QString & msg);
+    void scanFinished(int totalMatches, bool cancelled);
+
+private slots:
+    void onContextMenu(QMenu* menu);
+    void onFollowDisasm();
+    void onFollowDisasmAndDump();
+    void onFollowTargetInDump();
+    void onFollowDestination();
+    void onFollowAddressInDump();
+    void onToggleBreakpoint();
+    void onSetBreakpointAll();
+    void onRemoveBreakpointAll();
+    void onCopyAddress();
+    void onCopyInfo();
+    void onCopyLine();
+    void drainPending();
+
+private:
+    class Table;
+    class SearchList;
+    struct PendingState
+    {
+        std::mutex mutex;
+        std::deque<ReferenceMatch> queue;
+        QString taskName;
+        int percent = 0;
+        bool preparing = true;
+        bool finished = false;
+        bool cancelled = false;
+        bool noRanges = false;
+        qint64 elapsedMs = 0;
+    };
+
+    void setupColumns();
+    void setupActions();
+    void finishScan(bool cancelled, bool noRanges, qint64 elapsedMs);
+    void updateCountLabel();
+    void dismissPopups();
+    [[nodiscard]] std::vector<duint> selectedRows() const;
+    [[nodiscard]] duint primaryRowAddress(duint & rowOut) const;
+
+    DbgAdapter* mAdapter = nullptr;
+    ReferenceSearchKind mKind;
+    Table* mMainTable = nullptr;
+
+    QProgressBar* mProgress = nullptr;
+    QPushButton* mCancelButton = nullptr;
+    QLabel* mCountLabel = nullptr;
+    QTimer* mDrainTimer = nullptr;
+    QElapsedTimer mLastFilterRefresh;
+    bool mFilterDirty = false;
+
+    QAction* mFollowDisasmAction = nullptr;
+    QAction* mFollowDisasmAndDumpAction = nullptr;
+    QAction* mFollowTargetDumpAction = nullptr;
+    QAction* mFollowDestAction = nullptr;
+    QAction* mFollowAddrDumpAction = nullptr;
+    QAction* mToggleBpAction = nullptr;
+    QAction* mSetBpAllAction = nullptr;
+    QAction* mRemoveBpAllAction = nullptr;
+    QAction* mCopyAddressAction = nullptr;
+    QAction* mCopyInfoAction = nullptr;
+    QAction* mCopyLineAction = nullptr;
+
+    QThread* mWorker = nullptr;
+    std::shared_ptr<std::atomic<bool>> mCancelled;
+    std::shared_ptr<PendingState> mPending;
+    bool mScanning = false;
+};
+
+class ReferenceManager : public QTabWidget
+{
+    Q_OBJECT
+
+public:
+    ReferenceManager(Architecture* architecture, DbgAdapter* adapter, QWidget* parent = nullptr);
+    ~ReferenceManager() override;
+
+    bool startSearch(ReferenceSearchKind kind, ReferenceSearchScope scope,
+                     duint anchorAddress, duint anchorSize = 0);
+
+    [[nodiscard]] ReferenceView* currentReferenceView() const;
+
+signals:
+    void followDisasmRequested(duint address);
+    void followDumpRequested(duint address);
+    void logMessage(const QString & msg);
+    void showCpuRequested();
+
+public slots:
+    void onSessionEnded();
+    void onBreakpointsChanged();
+    void onSymbolsUpdated();
+
+private slots:
+    void closeTab(int index);
+    void closeAllTabs();
+
+private:
+    void clearTabs();
+
+    Architecture* mArchitecture = nullptr;
+    DbgAdapter* mAdapter = nullptr;
+    QPushButton* mCloseAllTabs = nullptr;
+};

@@ -101,8 +101,10 @@ public:
     [[nodiscard]] bool isPaused() const;
     [[nodiscard]] std::vector<ElfBugModuleInfo> moduleList() const;
     [[nodiscard]] std::vector<ElfBugModuleSymbol> moduleSymbols(duint modBase) const;
+    [[nodiscard]] QVector<DbgMemoryPage> memoryPages(bool sectionView) const;
     [[nodiscard]] int lastSignal() const { return mLastSignal.load(std::memory_order_relaxed); }
 
+    bool setBreakpoint(duint addr);
     bool toggleBreakpoint(duint addr);
     bool deleteBreakpoint(duint addr);
     bool setBreakpointEnabled(duint addr, bool enabled);

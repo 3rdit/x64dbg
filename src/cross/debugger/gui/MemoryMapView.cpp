@@ -437,6 +437,29 @@ void MemoryMapView::onContextMenu(const QPoint & pos)
     menu.addAction(DIcon("change-view"),
                    ConfigBool("Engine", "ListAllPages") ? tr("Section &view") : tr("Region &view"),
                    this, &MemoryMapView::onSwitchView);
+    const duint selRow = getInitialSelection();
+    if(selRow < getRowCount())
+    {
+        const duint regionBase = getCellUserdata(selRow, ColAddress);
+        const duint regionSize = getCellUserdata(selRow, ColSize);
+        if(regionBase != 0 && regionSize != 0)
+        {
+            menu.addSeparator();
+            QMenu* searchMenu = menu.addMenu(DIcon("search-for"), tr("&Search for"));
+            searchMenu->addAction(DIcon("search_for_string"), tr("&String references"), this, [this, regionBase, regionSize]
+            {
+                if(mAdapter && mAdapter->isActive())
+                    emit searchReferencesRequested(ReferenceSearchKind::StringReferences,
+                                                   ReferenceSearchScope::CurrentRegion, regionBase, regionSize);
+            });
+            searchMenu->addAction(DIcon("search_for_command"), tr("&Intermodular calls"), this, [this, regionBase, regionSize]
+            {
+                if(mAdapter && mAdapter->isActive())
+                    emit searchReferencesRequested(ReferenceSearchKind::IntermodularCalls,
+                                                   ReferenceSearchScope::CurrentRegion, regionBase, regionSize);
+            });
+        }
+    }
     menu.addSeparator();
     menu.addMenu(DIcon("goto"), tr("Go to"))->addAction(mGotoRipAction);
     menu.addSeparator();

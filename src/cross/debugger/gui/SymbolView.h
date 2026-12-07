@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "core/DbgAdapter.h"
+#include "core/ReferenceScanner.h"
 
 class Architecture;
 class QAction;
@@ -26,6 +27,7 @@ signals:
     void followDisasmRequested(duint address);
     void followDumpRequested(duint address);
     void followMemoryMapRequested(duint address);
+    void searchReferencesRequested(ReferenceSearchKind kind, ReferenceSearchScope scope, duint anchorAddress);
 
 public slots:
     void onSymbolsUpdated();

@@ -37,6 +37,7 @@
 #include "gui/CPUStack.h"
 #include "gui/GotoDialog.h"
 #include "gui/MemoryMapView.h"
+#include "gui/ReferenceView.h"
 #include "gui/SettingsDialog.h"
 #include "gui/SymbolView.h"
 #include "gui/ThreadView.h"
@@ -97,6 +98,7 @@ MainWindow::MainWindow(const QString & settingsPath, QWidget* parent)
     connect(mAdapter, &DbgAdapter::errorMessage, this, &MainWindow::onEngineError, Qt::QueuedConnection);
     connect(mAdapter, &DbgAdapter::stopped, this, &MainWindow::onStopped, Qt::QueuedConnection);
     connect(mAdapter, &DbgAdapter::breakpointsChanged, mDisassembly, &Disassembly::reloadData, Qt::QueuedConnection);
+    connect(mAdapter, &DbgAdapter::breakpointsChanged, mReferencesView, &ReferenceManager::onBreakpointsChanged, Qt::QueuedConnection);
     connect(mAdapter, &DbgAdapter::symbolsUpdated, this, &MainWindow::onSymbolsUpdated, Qt::QueuedConnection);
 
     updateWindowTitle();
@@ -250,6 +252,7 @@ void MainWindow::finishDebugThread()
     QCoreApplication::sendPostedEvents(mStack, QEvent::MetaCall);
     QCoreApplication::sendPostedEvents(mBreakpointsView, QEvent::MetaCall);
     QCoreApplication::sendPostedEvents(mMemoryMapView, QEvent::MetaCall);
+    QCoreApplication::sendPostedEvents(mReferencesView, QEvent::MetaCall);
     QCoreApplication::sendPostedEvents(mSymbolView, QEvent::MetaCall);
     QCoreApplication::sendPostedEvents(mThreadView, QEvent::MetaCall);
 
@@ -338,6 +341,46 @@ void MainWindow::setupActions()
     mActionGotoOrigin->setShortcut(ConfigShortcut("ActionGotoOrigin"));
     mActionGotoOrigin->setShortcutContext(Qt::WidgetWithChildrenShortcut);
     connect(mActionGotoOrigin, &QAction::triggered, this, &MainWindow::onGotoOrigin);
+
+    mActionFindStringsModule = new QAction(DIcon("search_for_string"), tr("&String references"), this);
+    mActionFindStringsModule->setShortcut(ConfigShortcut("ActionFindStringsModule"));
+    connect(mActionFindStringsModule, &QAction::triggered, this, [this]
+    {
+        startReferenceSearch(ReferenceSearchKind::StringReferences, ReferenceSearchScope::CurrentModule);
+    });
+
+    mActionFindCallsModule = new QAction(DIcon("search_for_command"), tr("&Intermodular calls"), this);
+    connect(mActionFindCallsModule, &QAction::triggered, this, [this]
+    {
+        startReferenceSearch(ReferenceSearchKind::IntermodularCalls, ReferenceSearchScope::CurrentModule);
+    });
+}
+
+void MainWindow::populateSearchMenu(QMenu* menu)
+{
+    auto addScopeMenu = [this, menu](const char* icon, const QString & title, const ReferenceSearchScope scope)
+    {
+        QMenu* sub = menu->addMenu(DIcon(icon), title);
+        if(scope == ReferenceSearchScope::CurrentModule)
+        {
+            sub->addAction(mActionFindStringsModule);
+            sub->addAction(mActionFindCallsModule);
+            return;
+        }
+        sub->addAction(DIcon("search_for_string"), tr("&String references"), this, [this, scope]
+        {
+            startReferenceSearch(ReferenceSearchKind::StringReferences, scope);
+        });
+        sub->addAction(DIcon("search_for_command"), tr("&Intermodular calls"), this, [this, scope]
+        {
+            startReferenceSearch(ReferenceSearchKind::IntermodularCalls, scope);
+        });
+    };
+
+    addScopeMenu("search_current_module", tr("Current &Module"), ReferenceSearchScope::CurrentModule);
+    addScopeMenu("search_current_region", tr("Current &Region"), ReferenceSearchScope::CurrentRegion);
+    addScopeMenu("search_all_modules", tr("All &User Modules"), ReferenceSearchScope::UserModules);
+    addScopeMenu("search_all_modules", tr("&All Modules"), ReferenceSearchScope::AllModules);
 }
 
 void MainWindow::setupMenus()
@@ -364,6 +407,7 @@ void MainWindow::setupMenus()
     addViewAction("log", tr("&Log"), mLog, "ViewLog");
     addViewAction("breakpoint", tr("&Breakpoints"), mBreakpointsView, "ViewBreakpoints");
     addViewAction("memory-map", tr("&Memory Map"), mMemoryMapView, "ViewMemoryMap");
+    addViewAction("search", tr("&References"), mReferencesView, "ViewReferences");
     addViewAction("pdb", tr("&Symbols"), mSymbolView, "ViewModules");
     addViewAction("arrow-threads", tr("&Threads"), mThreadView, "ViewThreads");
 
@@ -380,6 +424,9 @@ void MainWindow::setupMenus()
     mCpuTab->addAction(mActionToggleBp);
     mCpuTab->addAction(mActionGotoExpression);
     mDisassembly->addAction(mActionGotoOrigin);
+
+    mMenuSearch = menuBar()->addMenu(tr("&Search"));
+    populateSearchMenu(mMenuSearch);
 
     const auto menuOptions = menuBar()->addMenu(tr("&Options"));
     const auto actionPreferences = menuOptions->addAction(DIcon("settings"), tr("&Preferences"), this, &MainWindow::onPreferences);
@@ -436,7 +483,19 @@ void MainWindow::setupTabs()
     mTabWidget->addTab(mMemoryMapView, DIcon("memory-map"), tr("Memory Map"));
     connect(mMemoryMapView, &MemoryMapView::followDisasmRequested, this, &MainWindow::followInDisasm);
     connect(mMemoryMapView, &MemoryMapView::followDumpRequested, this, &MainWindow::followInDump);
+    connect(mMemoryMapView, &MemoryMapView::searchReferencesRequested, this, &MainWindow::startReferenceSearch);
     connect(mStack, &CPUStack::followMemoryMapRequested, this, &MainWindow::followInMemoryMap);
+
+    mReferencesView = new ReferenceManager(&gArch, mAdapter, this);
+    mReferencesView->setAccessibleName(tr("References"));
+    mTabWidget->addTab(mReferencesView, DIcon("search"), tr("References"));
+    connect(mReferencesView, &ReferenceManager::followDisasmRequested, this, &MainWindow::followInDisasm);
+    connect(mReferencesView, &ReferenceManager::followDumpRequested, this, &MainWindow::followInDump);
+    connect(mReferencesView, &ReferenceManager::logMessage, this, &MainWindow::onLogMessage);
+    connect(mReferencesView, &ReferenceManager::showCpuRequested, this, [this]
+    {
+        mTabWidget->setCurrentWidget(mCpuTab);
+    });
 
     mSymbolView = new SymbolView(&gArch, mAdapter, this);
     mSymbolView->setAccessibleName(tr("Symbols"));
@@ -444,6 +503,11 @@ void MainWindow::setupTabs()
     connect(mSymbolView, &SymbolView::followDisasmRequested, this, &MainWindow::followInDisasm);
     connect(mSymbolView, &SymbolView::followDumpRequested, this, &MainWindow::followInDump);
     connect(mSymbolView, &SymbolView::followMemoryMapRequested, this, &MainWindow::followInMemoryMap);
+    connect(mSymbolView, &SymbolView::searchReferencesRequested, this,
+            [this](const ReferenceSearchKind kind, const ReferenceSearchScope scope, const duint anchor)
+    {
+        startReferenceSearch(kind, scope, anchor);
+    });
     mThreadView = new ThreadView(mAdapter, this);
     mThreadView->setAccessibleName(tr("Threads"));
     mTabWidget->addTab(mThreadView, DIcon("arrow-threads"), tr("Threads"));
@@ -456,6 +520,8 @@ QWidget* MainWindow::createCpuTab()
     const auto memPage = new MemoryPage(0, 0, this);
     mDisassembly = new Disassembly(&gArch, false, this);
     mDisassembly->setAccessibleName(tr("Disassembly"));
+    mDisassembly->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(mDisassembly, &QWidget::customContextMenuRequested, this, &MainWindow::onDisassemblyContextMenu);
     mHexDump = new HexDump(&gArch, this, memPage);
     mHexDump->setAccessibleName(tr("Dump"));
     mStack = new CPUStack(&gArch, mAdapter, this);
@@ -706,6 +772,7 @@ void MainWindow::clearDebuggeeViews()
     mBreakpointsView->onSessionEnded();
     mThreadView->onSessionEnded();
     mMemoryMapView->onSessionEnded();
+    mReferencesView->onSessionEnded();
     mSymbolView->onSessionEnded();
     updateWindowTitle();
     updateSessionActions();
@@ -738,6 +805,10 @@ void MainWindow::updateSessionActions()
     mActionToggleBp->setEnabled(active);
     mActionGotoExpression->setEnabled(active);
     mActionGotoOrigin->setEnabled(active);
+    mActionFindStringsModule->setEnabled(active);
+    mActionFindCallsModule->setEnabled(active);
+    if(mMenuSearch)
+        mMenuSearch->setEnabled(active);
 }
 
 void MainWindow::onEngineError(const QString & error)
@@ -841,6 +912,47 @@ void MainWindow::onGotoOrigin()
         return;
 
     followInDisasm(rip);
+}
+
+duint MainWindow::currentDisasmAnchor() const
+{
+    if(mDisassembly && mDisassembly->getBase() != 0)
+    {
+        const duint va = mDisassembly->rvaToVa(mDisassembly->getInitialSelection());
+        if(va != 0)
+            return va;
+        return mDisassembly->getBase();
+    }
+    duint rip = 0;
+    if(mAdapter && mAdapter->readRegister("rip", rip))
+        return rip;
+    return 0;
+}
+
+void MainWindow::startReferenceSearch(const ReferenceSearchKind kind, const ReferenceSearchScope scope,
+                                      const duint anchorAddress, const duint anchorSize)
+{
+    if(!mAdapter || !mAdapter->isActive() || !mReferencesView)
+        return;
+
+    const duint anchor = anchorAddress != 0 ? anchorAddress : currentDisasmAnchor();
+    if(mReferencesView->startSearch(kind, scope, anchor, anchorSize))
+        mTabWidget->setCurrentWidget(mReferencesView);
+}
+
+void MainWindow::onDisassemblyContextMenu(const QPoint & pos)
+{
+    if(!mAdapter || !mAdapter->isActive())
+        return;
+
+    QMenu menu(this);
+    QMenu* searchMenu = menu.addMenu(DIcon("search-for"), tr("&Search for"));
+    populateSearchMenu(searchMenu);
+    menu.addSeparator();
+    menu.addAction(mActionToggleBp);
+    menu.addAction(mActionGotoExpression);
+    menu.addAction(mActionGotoOrigin);
+    menu.exec(mDisassembly->mapToGlobal(pos));
 }
 
 void MainWindow::onReleaseNotes()
@@ -970,6 +1082,7 @@ void MainWindow::onSymbolsUpdated()
     mStack->onSymbolsUpdated();
     mRegisters->reload();
     mBreakpointsView->refreshDisassembly();
+    mReferencesView->onSymbolsUpdated();
     mSymbolView->onSymbolsUpdated();
     if(mGotoDialog && mGotoDialog->isVisible())
         mGotoDialog->refresh();

@@ -765,8 +765,28 @@ void SymbolView::onModuleContextMenu(QMenu* menu)
     menu->addAction(DIcon("processor64"), tr("&Follow in Disassembler"), this, &SymbolView::onFollowModule);
     menu->addAction(DIcon("dump"), tr("Follow in &Dump"), this, &SymbolView::onFollowModuleDump);
     menu->addAction(mFollowModuleMemMapAction);
+    if(const duint base = selectedModuleBase(); base != 0)
+    {
+        menu->addSeparator();
+        QMenu* searchMenu = menu->addMenu(DIcon("search-for"), tr("&Search for"));
+        searchMenu->addAction(DIcon("search_for_string"), tr("&String references"), this, [this, base]
+        {
+            if(mAdapter && mAdapter->isActive())
+                emit searchReferencesRequested(ReferenceSearchKind::StringReferences,
+                                               ReferenceSearchScope::CurrentModule, base);
+        });
+        searchMenu->addAction(DIcon("search_for_command"), tr("&Intermodular calls"), this, [this, base]
+        {
+            if(mAdapter && mAdapter->isActive())
+                emit searchReferencesRequested(ReferenceSearchKind::IntermodularCalls,
+                                               ReferenceSearchScope::CurrentModule, base);
+        });
+    }
     if(!mModuleList->mCurList->getCellContent(row, ColModPath).isEmpty())
+    {
+        menu->addSeparator();
         menu->addAction(DIcon("copyfilepath"), tr("Copy File &Path"), this, &SymbolView::onCopyModulePath);
+    }
 }
 
 void SymbolView::onSymbolContextMenu(QMenu* menu)

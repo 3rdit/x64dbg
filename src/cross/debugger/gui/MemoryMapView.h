@@ -4,6 +4,7 @@
 #include <QHash>
 
 #include "core/DbgAdapter.h"
+#include "core/ReferenceScanner.h"
 
 class QAction;
 class QHideEvent;
@@ -21,6 +22,8 @@ public:
 signals:
     void followDisasmRequested(duint address);
     void followDumpRequested(duint address);
+    void searchReferencesRequested(ReferenceSearchKind kind, ReferenceSearchScope scope,
+                                   duint anchorAddress, duint anchorSize);
 
 protected:
     void showEvent(QShowEvent* event) override;
